@@ -1,0 +1,14 @@
+# Target labels
+ box2d-populate
+# Source files and their labels
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/CMakeFiles/box2d-populate
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/CMakeFiles/box2d-populate.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/CMakeFiles/box2d-populate-complete.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-build.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-configure.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-download.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-install.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-mkdir.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-patch.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-test.rule
+/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-subbuild/box2d-populate-prefix/src/box2d-populate-stamp/box2d-populate-update.rule

@@ -1,0 +1,9 @@
+{
+	"InstallScripts" : 
+	[
+		"/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/cmake_install.cmake",
+		"/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-build/cmake_install.cmake",
+		"/Users/kostakarathanasopoulos/Personal/Projects/Active/attack_sim/build/_deps/box2d-build/src/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

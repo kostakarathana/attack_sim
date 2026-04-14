@@ -1,0 +1,2252 @@
+#include "HumanRenderer.h"
+#include "ShapeDrawer.h"
+#include "gore/WoundRenderer.h"
+#include "core/Constants.h"
+#include "core/Types.h"
+#include "math/MathUtils.h"
+#include <SDL2/SDL2_gfxPrimitives.h>
+#include <cmath>
+#include <algorithm>
+
+namespace sim {
+
+// ============================================================================
+// HELPER: Skin color with temperature variation per body part region
+// ============================================================================
+static ColorRGBA skinVariation(const ColorRGBA& base, float warmth, float paleness) {
+    int r = static_cast<int>(base.r + warmth * 12 - paleness * 8);
+    int g = static_cast<int>(base.g + warmth * 3 - paleness * 5);
+    int b = static_cast<int>(base.b - warmth * 5 - paleness * 3);
+    return ColorRGBA(
+        static_cast<uint8_t>(std::clamp(r, 0, 255)),
+        static_cast<uint8_t>(std::clamp(g, 0, 255)),
+        static_cast<uint8_t>(std::clamp(b, 0, 255)),
+        base.a);
+}
+
+// Helper: draw a smooth multi-segment organic polygon
+static void drawOrganicShape(const Vec2& center, float angle,
+                              const float* xOffsets, const float* yOffsets, int count,
+                              const ColorRGBA& color) {
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+    std::vector<Sint16> vx(count), vy(count);
+    for (int i = 0; i < count; ++i) {
+        float rx = xOffsets[i] * cosA - yOffsets[i] * sinA;
+        float ry = xOffsets[i] * sinA + yOffsets[i] * cosA;
+        vx[i] = static_cast<Sint16>(center.x + rx);
+        vy[i] = static_cast<Sint16>(center.y + ry);
+    }
+    ShapeDrawer::filledPolygon(vx.data(), vy.data(), count, color);
+}
+
+// Helper: rotated point
+static Vec2 rotPt(const Vec2& center, float cosA, float sinA, float lx, float ly) {
+    return Vec2(center.x + lx * cosA - ly * sinA,
+                center.y + lx * sinA + ly * cosA);
+}
+
+// ============================================================================
+// LIGHTING
+// ============================================================================
+ColorRGBA HumanRenderer::applyLighting(const ColorRGBA& base, float normalX, float normalY) const {
+    float lx = m_lightDirX, ly = m_lightDirY;
+    float ll = std::sqrt(lx * lx + ly * ly);
+    if (ll > 0.001f) { lx /= ll; ly /= ll; }
+    float ndotl = std::max(0.0f, -(normalX * lx + normalY * ly));
+    float diffuse = m_ambientLight + m_diffuseStrength * ndotl;
+    diffuse = clampf(diffuse, 0.0f, 1.0f);
+    float scatter = std::max(0.0f, normalX * lx + normalY * ly) * 0.08f;
+    uint8_t r = static_cast<uint8_t>(clampf(base.r * diffuse + scatter * 40, 0, 255));
+    uint8_t g = static_cast<uint8_t>(clampf(base.g * diffuse + scatter * 15, 0, 255));
+    uint8_t b = static_cast<uint8_t>(clampf(base.b * diffuse + scatter * 8, 0, 255));
+    return ColorRGBA(r, g, b, base.a);
+}
+
+ColorRGBA HumanRenderer::applyAmbientOcclusion(const ColorRGBA& base, float aoFactor) const {
+    float ao = 1.0f - aoFactor * 0.35f;
+    return ColorRGBA(
+        static_cast<uint8_t>(base.r * ao),
+        static_cast<uint8_t>(base.g * ao),
+        static_cast<uint8_t>(base.b * ao),
+        base.a);
+}
+
+// ============================================================================
+// SHADOWS
+// ============================================================================
+void HumanRenderer::renderShadow(SDL_Renderer* renderer, const BodyPart& part) {
+    Vec2 pos = part.getPosition();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    int sx = static_cast<int>(pos.x + 3);
+    int sy = static_cast<int>(pos.y + 4);
+    if (part.isCircle()) {
+        int rad = static_cast<int>(w / 2.0f);
+        ShapeDrawer::filledCircle(sx, sy, rad + 1, ColorRGBA(0, 0, 0, 22));
+        ShapeDrawer::filledCircle(sx + 1, sy + 1, rad, ColorRGBA(0, 0, 0, 18));
+    } else {
+        ShapeDrawer::filledRotatedRect(pos.x + 3, pos.y + 4, w + 2, h + 2, part.getAngle(),
+                                        ColorRGBA(0, 0, 0, 20));
+        ShapeDrawer::filledRotatedRect(pos.x + 4, pos.y + 5, w, h, part.getAngle(),
+                                        ColorRGBA(0, 0, 0, 15));
+    }
+}
+
+void HumanRenderer::renderSweatDrops(SDL_Renderer* renderer, const Vec2& pos, float intensity) {
+    if (intensity < 0.1f) return;
+    int count = static_cast<int>(intensity * 6);
+    for (int i = 0; i < count; ++i) {
+        float ox = randomFloat(-10, 10);
+        float oy = randomFloat(-6, 12);
+        ShapeDrawer::filledCircle(
+            static_cast<int>(pos.x + ox),
+            static_cast<int>(pos.y + oy),
+            1, ColorRGBA(180, 200, 220, static_cast<uint8_t>(intensity * 120)));
+        // Reflection dot
+        ShapeDrawer::filledCircle(
+            static_cast<int>(pos.x + ox - 0.3f),
+            static_cast<int>(pos.y + oy - 0.3f),
+            0, ColorRGBA(220, 235, 250, static_cast<uint8_t>(intensity * 80)));
+    }
+}
+
+// ============================================================================
+// MAIN RENDER
+// ============================================================================
+void HumanRenderer::render(SDL_Renderer* renderer, const Ragdoll& ragdoll,
+                             const DamageSystem& damageSystem,
+                             const BehaviorSystem::FacialExpression& expression,
+                             EmotionalState emotionalState) {
+    // Layer 1: Shadows
+    for (const auto& part : ragdoll.getBodyParts()) {
+        if (part) renderShadow(renderer, *part);
+    }
+
+    // Layer 2: Connectors (fills gaps)
+    renderConnectors(renderer, ragdoll);
+
+    // Layer 3: Back limbs
+    auto* upperArmL = ragdoll.getBodyPart(BodyPartType::UpperArmLeft);
+    auto* lowerArmL = ragdoll.getBodyPart(BodyPartType::LowerArmLeft);
+    auto* handL = ragdoll.getBodyPart(BodyPartType::HandLeft);
+    auto* upperLegL = ragdoll.getBodyPart(BodyPartType::UpperLegLeft);
+    auto* lowerLegL = ragdoll.getBodyPart(BodyPartType::LowerLegLeft);
+    auto* footL = ragdoll.getBodyPart(BodyPartType::FootLeft);
+
+    if (upperArmL) renderUpperArm(renderer, *upperArmL);
+    if (lowerArmL) renderLowerArm(renderer, *lowerArmL);
+    if (handL) renderHand(renderer, *handL);
+    if (upperLegL) renderUpperLeg(renderer, *upperLegL);
+    if (lowerLegL) renderLowerLeg(renderer, *lowerLegL);
+    if (footL) renderFoot(renderer, *footL);
+
+    // Layer 4: Torso
+    auto* lowerTorso = ragdoll.getBodyPart(BodyPartType::LowerTorso);
+    auto* upperTorso = ragdoll.getBodyPart(BodyPartType::UpperTorso);
+    if (lowerTorso) renderTorso(renderer, *lowerTorso, false);
+    if (upperTorso) renderTorso(renderer, *upperTorso, true);
+
+    // Layer 5: Front limbs
+    auto* upperArmR = ragdoll.getBodyPart(BodyPartType::UpperArmRight);
+    auto* lowerArmR = ragdoll.getBodyPart(BodyPartType::LowerArmRight);
+    auto* handR = ragdoll.getBodyPart(BodyPartType::HandRight);
+    auto* upperLegR = ragdoll.getBodyPart(BodyPartType::UpperLegRight);
+    auto* lowerLegR = ragdoll.getBodyPart(BodyPartType::LowerLegRight);
+    auto* footR = ragdoll.getBodyPart(BodyPartType::FootRight);
+
+    if (upperArmR) renderUpperArm(renderer, *upperArmR);
+    if (lowerArmR) renderLowerArm(renderer, *lowerArmR);
+    if (handR) renderHand(renderer, *handR);
+    if (upperLegR) renderUpperLeg(renderer, *upperLegR);
+    if (lowerLegR) renderLowerLeg(renderer, *lowerLegR);
+    if (footR) renderFoot(renderer, *footR);
+
+    // Layer 6: Neck
+    auto* neck = ragdoll.getBodyPart(BodyPartType::Neck);
+    if (neck) renderNeck(renderer, *neck);
+
+    // Layer 7: Head
+    auto* head = ragdoll.getBodyPart(BodyPartType::Head);
+    if (head) renderHead(renderer, *head, damageSystem, expression, emotionalState);
+}
+
+// ============================================================================
+// SKIN COLOR
+// ============================================================================
+ColorRGBA HumanRenderer::getSkinColor(const BodyPart& part) const {
+    ColorRGBA base = Colors::Skin;
+    float bruise = part.getBruiseLevel();
+    if (bruise > 0.0f) {
+        ColorRGBA bruiseColor;
+        if (bruise < 0.3f) {
+            bruiseColor = ColorRGBA(200, 100, 100, 220);
+        } else if (bruise < 0.6f) {
+            bruiseColor = ColorRGBA::lerp(ColorRGBA(200, 100, 100, 220), Colors::Bruise,
+                                          (bruise - 0.3f) / 0.3f);
+        } else {
+            bruiseColor = ColorRGBA::lerp(Colors::Bruise, Colors::DeepBruise,
+                                          (bruise - 0.6f) / 0.4f);
+        }
+        base = ColorRGBA::lerp(base, bruiseColor, bruise * 0.8f);
+    }
+    float swelling = part.getSwelling();
+    if (swelling > 0.0f) {
+        base.r = static_cast<uint8_t>(std::min(255, base.r + static_cast<int>(swelling * 40)));
+        base.g = static_cast<uint8_t>(std::max(0, base.g - static_cast<int>(swelling * 10)));
+    }
+    if (part.isFractured()) {
+        base = ColorRGBA::lerp(base, ColorRGBA(220, 210, 200, 255), 0.15f);
+    }
+    return base;
+}
+
+// ============================================================================
+// BASE BODY PART RENDERER (generic fallback)
+// ============================================================================
+void HumanRenderer::renderBodyPartBase(SDL_Renderer* renderer, const BodyPart& part,
+                                         const ColorRGBA& baseColor) {
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float swell = 1.0f + part.getSwelling() * 0.25f;
+    w *= swell; h *= swell;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+
+    if (part.isCircle()) {
+        int radius = static_cast<int>(w / 2.0f);
+        int cx = static_cast<int>(pos.x);
+        int cy = static_cast<int>(pos.y);
+        ColorRGBA lit = applyLighting(baseColor, -sinA, -cosA);
+        ShapeDrawer::filledCircle(cx, cy, radius, lit);
+        int hlx = cx - static_cast<int>(radius * 0.25f);
+        int hly = cy - static_cast<int>(radius * 0.3f);
+        ShapeDrawer::filledCircle(hlx, hly, static_cast<int>(radius * 0.3f),
+                                   ColorRGBA(255, 245, 235, static_cast<uint8_t>(m_specularStrength * 140)));
+        ColorRGBA shadow = Colors::SkinShadow;
+        shadow.a = 60;
+        ShapeDrawer::circle(cx + 1, cy + 1, radius, shadow);
+    } else {
+        ColorRGBA litColor = applyLighting(baseColor, -sinA, -cosA);
+        ShapeDrawer::filledRotatedRect(pos.x, pos.y, w, h, angle, litColor);
+    }
+}
+
+// ============================================================================
+// HEAD - Massively detailed
+// ============================================================================
+void HumanRenderer::renderHead(SDL_Renderer* renderer, const BodyPart& head,
+                                 const DamageSystem& damageSystem,
+                                 const BehaviorSystem::FacialExpression& expression,
+                                 EmotionalState emotionalState) {
+    ColorRGBA skinColor = getSkinColor(head);
+    Vec2 pos = head.getPosition();
+    float angle = head.getAngle();
+    int radius = static_cast<int>(head.getWidth() * PIXELS_PER_METER / 2.0f);
+    float swell = 1.0f + head.getSwelling() * 0.2f;
+    radius = static_cast<int>(radius * swell);
+    int cx = static_cast<int>(pos.x);
+    int cy = static_cast<int>(pos.y);
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA,
+                    pos.y + lx * sinA + ly * cosA);
+    };
+
+    // --- HAIR (behind head) ---
+    int hairRadius = radius + 5;
+    ColorRGBA hairColor = Colors::Hair;
+    int hairCx = cx - static_cast<int>(sinA * 3);
+    int hairCy = cy - static_cast<int>(cosA * 3);
+    ShapeDrawer::filledCircle(hairCx, hairCy, hairRadius, hairColor);
+    // Hair texture lines
+    for (int i = 0; i < 12; ++i) {
+        float a = (float)i / 12.0f * 3.14159f - 0.2f;
+        float r1 = hairRadius * 0.5f;
+        float r2 = hairRadius * 0.95f;
+        Vec2 h1 = rot(std::cos(a) * r1, std::sin(a) * r1 - hairRadius * 0.4f);
+        Vec2 h2 = rot(std::cos(a) * r2, std::sin(a) * r2 - hairRadius * 0.3f);
+        ShapeDrawer::line(static_cast<int>(h1.x), static_cast<int>(h1.y),
+                          static_cast<int>(h2.x), static_cast<int>(h2.y),
+                          ColorRGBA(hairColor.r - 15, hairColor.g - 10, hairColor.b - 5, 100));
+    }
+    // Hair shine
+    Vec2 hs = rot(-radius * 0.2f, -radius * 0.8f);
+    ShapeDrawer::filledEllipse(static_cast<int>(hs.x), static_cast<int>(hs.y),
+                                static_cast<int>(radius * 0.5f), static_cast<int>(radius * 0.15f),
+                                ColorRGBA(hairColor.r + 30, hairColor.g + 25, hairColor.b + 15, 50));
+
+    // --- SKULL SHAPE (slightly elongated vertically) ---
+    // Multiple layered circles for head shape
+    ColorRGBA litSkin = applyLighting(skinColor, -sinA * 0.5f, -0.5f);
+    // Back of skull (slightly larger)
+    Vec2 skullBack = rot(0, -radius * 0.15f);
+    ShapeDrawer::filledCircle(static_cast<int>(skullBack.x), static_cast<int>(skullBack.y),
+                               radius + 1, ColorRGBA(litSkin.r - 3, litSkin.g - 3, litSkin.b - 2, litSkin.a));
+    // Main head
+    ShapeDrawer::filledCircle(cx, cy + 1, radius, litSkin);
+    // Jaw area (slightly wider at bottom)
+    Vec2 jawCenter = rot(0, radius * 0.35f);
+    ShapeDrawer::filledEllipse(static_cast<int>(jawCenter.x), static_cast<int>(jawCenter.y),
+                                static_cast<int>(radius * 0.85f), static_cast<int>(radius * 0.55f),
+                                litSkin);
+    // Chin
+    Vec2 chin = rot(0, radius * 0.85f);
+    ShapeDrawer::filledCircle(static_cast<int>(chin.x), static_cast<int>(chin.y),
+                               static_cast<int>(radius * 0.35f),
+                               skinVariation(litSkin, 0.3f, 0));
+    // Chin cleft shadow
+    Vec2 chinCleft = rot(0, radius * 0.75f);
+    ShapeDrawer::filledCircle(static_cast<int>(chinCleft.x), static_cast<int>(chinCleft.y),
+                               static_cast<int>(radius * 0.06f),
+                               ColorRGBA(litSkin.r - 12, litSkin.g - 10, litSkin.b - 8, 60));
+
+    // --- TEMPLES ---
+    for (int side = -1; side <= 1; side += 2) {
+        // Temple depression
+        Vec2 temple = rot(side * radius * 0.85f, -radius * 0.15f);
+        ShapeDrawer::filledCircle(static_cast<int>(temple.x), static_cast<int>(temple.y),
+                                   static_cast<int>(radius * 0.18f),
+                                   ColorRGBA(litSkin.r - 6, litSkin.g - 5, litSkin.b - 3, 50));
+        // Temple vein
+        Vec2 tv1 = rot(side * radius * 0.7f, -radius * 0.3f);
+        Vec2 tv2 = rot(side * radius * 0.85f, -radius * 0.05f);
+        Vec2 tv3 = rot(side * radius * 0.78f, radius * 0.1f);
+        ShapeDrawer::line(static_cast<int>(tv1.x), static_cast<int>(tv1.y),
+                          static_cast<int>(tv2.x), static_cast<int>(tv2.y),
+                          ColorRGBA(120, 140, 170, 18));
+        ShapeDrawer::line(static_cast<int>(tv2.x), static_cast<int>(tv2.y),
+                          static_cast<int>(tv3.x), static_cast<int>(tv3.y),
+                          ColorRGBA(120, 140, 170, 14));
+    }
+
+    // --- CHEEKBONES ---
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 cheek = rot(side * radius * 0.6f, radius * 0.1f);
+        ShapeDrawer::filledCircle(static_cast<int>(cheek.x), static_cast<int>(cheek.y),
+                                   static_cast<int>(radius * 0.25f),
+                                   ColorRGBA(litSkin.r + 4, litSkin.g + 1, litSkin.b - 2, 40));
+        // Cheek hollow below cheekbone
+        Vec2 hollow = rot(side * radius * 0.55f, radius * 0.28f);
+        ShapeDrawer::filledCircle(static_cast<int>(hollow.x), static_cast<int>(hollow.y),
+                                   static_cast<int>(radius * 0.15f),
+                                   ColorRGBA(litSkin.r - 8, litSkin.g - 6, litSkin.b - 4, 25));
+    }
+
+    // --- FOREHEAD ---
+    Vec2 foreheadHL = rot(-radius * 0.15f, -radius * 0.4f);
+    ShapeDrawer::filledEllipse(static_cast<int>(foreheadHL.x), static_cast<int>(foreheadHL.y),
+                                static_cast<int>(radius * 0.4f), static_cast<int>(radius * 0.2f),
+                                ColorRGBA(255, 248, 240, 40));
+    // Brow ridge
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 browRidge = rot(side * radius * 0.3f, -radius * 0.35f);
+        ShapeDrawer::filledEllipse(static_cast<int>(browRidge.x), static_cast<int>(browRidge.y),
+                                    static_cast<int>(radius * 0.22f), static_cast<int>(radius * 0.08f),
+                                    ColorRGBA(litSkin.r - 3, litSkin.g - 2, litSkin.b - 1, 35));
+    }
+
+    // --- EARS (detailed) ---
+    for (int side = -1; side <= 1; side += 2) {
+        ColorRGBA earColor = applyAmbientOcclusion(skinColor, 0.2f);
+        Vec2 earPos = rot(side * (radius + 2), radius * 0.05f);
+        int ex = static_cast<int>(earPos.x);
+        int ey = static_cast<int>(earPos.y);
+        int earW = static_cast<int>(radius * 0.18f);
+        int earH = static_cast<int>(radius * 0.32f);
+        // Outer ear
+        ShapeDrawer::filledEllipse(ex, ey, earW, earH, earColor);
+        // Ear ridge (helix)
+        ShapeDrawer::ellipse(ex, ey, earW - 1, earH - 1,
+                             ColorRGBA(earColor.r - 15, earColor.g - 12, earColor.b - 8, 80));
+        // Anti-helix
+        ShapeDrawer::ellipse(ex + side, ey, static_cast<int>(earW * 0.6f), static_cast<int>(earH * 0.6f),
+                             ColorRGBA(earColor.r - 20, earColor.g - 15, earColor.b - 10, 50));
+        // Ear canal
+        Vec2 canal = rot(side * (radius + 1), radius * 0.08f);
+        ShapeDrawer::filledCircle(static_cast<int>(canal.x), static_cast<int>(canal.y),
+                                   static_cast<int>(radius * 0.06f),
+                                   ColorRGBA(skinColor.r - 40, skinColor.g - 35, skinColor.b - 25, 120));
+        // Earlobe
+        Vec2 lobe = rot(side * (radius + 2), radius * 0.25f);
+        ShapeDrawer::filledCircle(static_cast<int>(lobe.x), static_cast<int>(lobe.y),
+                                   static_cast<int>(radius * 0.1f),
+                                   skinVariation(earColor, 0.8f, 0));
+        // Tragus
+        Vec2 tragus = rot(side * (radius * 0.88f), radius * 0.05f);
+        ShapeDrawer::filledCircle(static_cast<int>(tragus.x), static_cast<int>(tragus.y),
+                                   static_cast<int>(radius * 0.05f),
+                                   ColorRGBA(earColor.r - 5, earColor.g - 4, earColor.b - 3, 80));
+    }
+
+    // --- JAWLINE ---
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 j1 = rot(side * radius * 0.82f, 0);
+        Vec2 j2 = rot(side * radius * 0.7f, radius * 0.45f);
+        Vec2 j3 = rot(side * radius * 0.35f, radius * 0.75f);
+        ShapeDrawer::line(static_cast<int>(j1.x), static_cast<int>(j1.y),
+                          static_cast<int>(j2.x), static_cast<int>(j2.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 30));
+        ShapeDrawer::line(static_cast<int>(j2.x), static_cast<int>(j2.y),
+                          static_cast<int>(j3.x), static_cast<int>(j3.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+    }
+
+    // --- NASOLABIAL FOLDS ---
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 nl1 = rot(side * radius * 0.28f, radius * 0.18f);
+        Vec2 nl2 = rot(side * radius * 0.22f, radius * 0.55f);
+        ShapeDrawer::line(static_cast<int>(nl1.x), static_cast<int>(nl1.y),
+                          static_cast<int>(nl2.x), static_cast<int>(nl2.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 22));
+    }
+
+    // --- FACE ---
+    float headHealth = damageSystem.getHealth(BodyPartType::Head).getHealthPercent();
+    float damageLevel = 1.0f - headHealth;
+    renderFace(renderer, pos, static_cast<float>(radius), angle, damageLevel, expression, emotionalState);
+
+    // Sweat
+    if (emotionalState == EmotionalState::Afraid || emotionalState == EmotionalState::Panicked ||
+        emotionalState == EmotionalState::InPain || emotionalState == EmotionalState::Agonizing) {
+        renderSweatDrops(renderer, pos, 0.5f);
+    }
+
+    // --- SKIN PORES (subtle texture) ---
+    for (int i = 0; i < 20; ++i) {
+        float pa = randomFloat(0, 6.28f);
+        float pr = randomFloat(0.3f, 0.85f) * radius;
+        Vec2 pore = rot(std::cos(pa) * pr, std::sin(pa) * pr);
+        ShapeDrawer::filledCircle(static_cast<int>(pore.x), static_cast<int>(pore.y),
+                                   0, ColorRGBA(litSkin.r - 5, litSkin.g - 4, litSkin.b - 3, 15));
+    }
+
+    // --- SPECULAR RIM ---
+    ShapeDrawer::circle(cx, cy, radius, ColorRGBA(255, 248, 240, 12));
+
+    renderWounds(renderer, head);
+}
+
+// ============================================================================
+// FACE - Highly detailed
+// ============================================================================
+void HumanRenderer::renderFace(SDL_Renderer* renderer, const Vec2& headCenter,
+                                 float headRadius, float angle, float damageLevel,
+                                 const BehaviorSystem::FacialExpression& expr,
+                                 EmotionalState emotionalState) {
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(headCenter.x + lx * cosA - ly * sinA,
+                    headCenter.y + lx * sinA + ly * cosA);
+    };
+    float s = headRadius / 9.0f;
+
+    // ---- EYES ----
+    float eyeSpacing = 3.5f * s;
+    float eyeY = -1.0f * s;
+    float baseEyeW = 2.6f * s;
+    float baseEyeH = 1.8f * s * expr.eyeOpenness;
+    baseEyeH = std::max(0.0f, baseEyeH);
+    float pupilSize = 1.2f * s;
+    float irisSize = 1.7f * s;
+
+    if (emotionalState == EmotionalState::Panicked || emotionalState == EmotionalState::Afraid) {
+        pupilSize *= 1.4f;
+    } else if (emotionalState == EmotionalState::Dead) {
+        pupilSize *= 1.6f;
+    }
+
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 eyePos = rot(side * eyeSpacing, eyeY);
+        int ex = static_cast<int>(eyePos.x);
+        int ey = static_cast<int>(eyePos.y);
+
+        if (expr.eyeOpenness < 0.05f) {
+            // Closed eyes - thick line with lash
+            Vec2 eL = rot(side * eyeSpacing - baseEyeW * 0.9f, eyeY);
+            Vec2 eR = rot(side * eyeSpacing + baseEyeW * 0.9f, eyeY);
+            ShapeDrawer::thickLine(
+                static_cast<int>(eL.x), static_cast<int>(eL.y),
+                static_cast<int>(eR.x), static_cast<int>(eR.y),
+                2, Colors::SkinShadow);
+            // Lash line
+            ShapeDrawer::line(
+                static_cast<int>(eL.x), static_cast<int>(eL.y) - 1,
+                static_cast<int>(eR.x), static_cast<int>(eR.y) - 1,
+                ColorRGBA(40, 30, 25, 100));
+            continue;
+        }
+
+        // Eye socket shadow
+        ShapeDrawer::filledEllipse(ex, ey,
+            static_cast<int>(baseEyeW + 2), static_cast<int>(std::max(1.0f, baseEyeH + 2)),
+            ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 35));
+
+        // Sclera (eye white)
+        ShapeDrawer::filledEllipse(ex, ey,
+            static_cast<int>(baseEyeW), static_cast<int>(std::max(1.0f, baseEyeH)),
+            Colors::EyeWhite);
+
+        // Bloodshot
+        if (damageLevel > 0.3f || emotionalState == EmotionalState::InPain) {
+            float bloodshot = std::min(1.0f, damageLevel + (emotionalState == EmotionalState::InPain ? 0.3f : 0.0f));
+            // Multiple red veins
+            for (int v = 0; v < 3; ++v) {
+                float va = v * 1.2f + side * 0.5f;
+                Vec2 v1 = rot(side * eyeSpacing + std::cos(va) * baseEyeW * 0.3f, eyeY + std::sin(va) * baseEyeH * 0.3f);
+                Vec2 v2 = rot(side * eyeSpacing + std::cos(va) * baseEyeW * 0.85f, eyeY + std::sin(va) * baseEyeH * 0.7f);
+                ShapeDrawer::line(static_cast<int>(v1.x), static_cast<int>(v1.y),
+                                  static_cast<int>(v2.x), static_cast<int>(v2.y),
+                                  ColorRGBA(200, 80, 80, static_cast<uint8_t>(bloodshot * 60)));
+            }
+        }
+
+        // Iris with color depth
+        ColorRGBA irisColor = Colors::Iris;
+        if (emotionalState == EmotionalState::Dead) {
+            irisColor = ColorRGBA(100, 110, 120, 200);
+        }
+        ShapeDrawer::filledCircle(ex, ey, static_cast<int>(irisSize), irisColor);
+        // Iris ring (limbal ring)
+        ShapeDrawer::circle(ex, ey, static_cast<int>(irisSize),
+                           ColorRGBA(irisColor.r - 30, irisColor.g - 20, irisColor.b - 10, 120));
+        // Iris texture - radial lines
+        for (int r = 0; r < 8; ++r) {
+            float ra = r * 0.785f;
+            Vec2 ri = rot(side * eyeSpacing + std::cos(ra) * pupilSize * 0.8f, eyeY + std::sin(ra) * pupilSize * 0.8f);
+            Vec2 ro = rot(side * eyeSpacing + std::cos(ra) * irisSize * 0.85f, eyeY + std::sin(ra) * irisSize * 0.85f);
+            ShapeDrawer::line(static_cast<int>(ri.x), static_cast<int>(ri.y),
+                              static_cast<int>(ro.x), static_cast<int>(ro.y),
+                              ColorRGBA(irisColor.r - 15, irisColor.g + 10, irisColor.b + 5, 40));
+        }
+
+        // Pupil
+        ShapeDrawer::filledCircle(ex, ey, static_cast<int>(pupilSize), Colors::Pupil);
+
+        // Eye highlight (catchlight)
+        if (emotionalState != EmotionalState::Dead) {
+            ShapeDrawer::filledCircle(ex - static_cast<int>(0.7f * s), ey - static_cast<int>(0.5f * s),
+                                       static_cast<int>(0.6f * s), ColorRGBA(255, 255, 255, 220));
+            // Secondary catchlight
+            ShapeDrawer::filledCircle(ex + static_cast<int>(0.3f * s), ey + static_cast<int>(0.3f * s),
+                                       static_cast<int>(0.25f * s), ColorRGBA(255, 255, 255, 100));
+        }
+
+        // Eyelid with skin color
+        if (expr.eyeOpenness < 0.8f) {
+            float lidDrop = (1.0f - expr.eyeOpenness) * baseEyeH * 0.8f;
+            ShapeDrawer::filledEllipse(ex, ey - static_cast<int>(lidDrop * 0.25f),
+                static_cast<int>(baseEyeW + 1), static_cast<int>(std::max(1.0f, lidDrop)),
+                ColorRGBA(Colors::Skin.r, Colors::Skin.g, Colors::Skin.b,
+                          static_cast<uint8_t>((1.0f - expr.eyeOpenness) * 230)));
+        }
+
+        // Upper eyelid crease
+        Vec2 crL = rot(side * eyeSpacing - baseEyeW * 0.8f, eyeY - baseEyeH * 0.7f);
+        Vec2 crC = rot(side * eyeSpacing, eyeY - baseEyeH * 0.9f);
+        Vec2 crR = rot(side * eyeSpacing + baseEyeW * 0.8f, eyeY - baseEyeH * 0.65f);
+        ShapeDrawer::line(static_cast<int>(crL.x), static_cast<int>(crL.y),
+                          static_cast<int>(crC.x), static_cast<int>(crC.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 45));
+        ShapeDrawer::line(static_cast<int>(crC.x), static_cast<int>(crC.y),
+                          static_cast<int>(crR.x), static_cast<int>(crR.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 40));
+
+        // Eyelashes (top)
+        for (int l = 0; l < 5; ++l) {
+            float lFrac = (l + 0.5f) / 5.0f;
+            float lashX = side * eyeSpacing + (lFrac - 0.5f) * baseEyeW * 1.6f;
+            Vec2 lBase = rot(lashX, eyeY - baseEyeH * 0.5f);
+            Vec2 lTip = rot(lashX + side * 0.15f * s, eyeY - baseEyeH * 0.5f - 0.8f * s);
+            ShapeDrawer::line(static_cast<int>(lBase.x), static_cast<int>(lBase.y),
+                              static_cast<int>(lTip.x), static_cast<int>(lTip.y),
+                              ColorRGBA(30, 20, 15, 120));
+        }
+
+        // Swollen eye if damaged
+        if (damageLevel > 0.5f) {
+            ShapeDrawer::filledEllipse(ex, ey + static_cast<int>(1.5f * s),
+                static_cast<int>(baseEyeW * 1.2f), static_cast<int>(baseEyeW * 0.4f * damageLevel),
+                Colors::Bruise);
+        }
+
+        // Under-eye shadow
+        Vec2 underEye = rot(side * eyeSpacing, eyeY + baseEyeH * 0.6f);
+        ShapeDrawer::filledEllipse(static_cast<int>(underEye.x), static_cast<int>(underEye.y),
+                                    static_cast<int>(baseEyeW * 0.8f), static_cast<int>(s * 0.3f),
+                                    ColorRGBA(Colors::SkinShadow.r - 10, Colors::SkinShadow.g - 15,
+                                              Colors::SkinShadow.b - 5, 20));
+
+        // Tear duct (inner corner)
+        Vec2 tearDuct = rot(side * (eyeSpacing - baseEyeW * 0.75f), eyeY + s * 0.15f);
+        ShapeDrawer::filledCircle(static_cast<int>(tearDuct.x), static_cast<int>(tearDuct.y),
+                                   static_cast<int>(s * 0.2f),
+                                   ColorRGBA(220, 170, 160, 100));
+
+        // Tears
+        if (expr.isCrying) {
+            Vec2 tearStart = rot(side * eyeSpacing, eyeY + baseEyeH * 0.7f);
+            Vec2 tearMid = rot(side * eyeSpacing + side * 0.3f * s, eyeY + baseEyeH * 0.7f + 3.0f * s);
+            Vec2 tearEnd = rot(side * eyeSpacing + side * 0.5f * s, eyeY + baseEyeH * 0.7f + 6.0f * s);
+            ShapeDrawer::thickLine(
+                static_cast<int>(tearStart.x), static_cast<int>(tearStart.y),
+                static_cast<int>(tearMid.x), static_cast<int>(tearMid.y),
+                1, ColorRGBA(180, 210, 240, 140));
+            ShapeDrawer::thickLine(
+                static_cast<int>(tearMid.x), static_cast<int>(tearMid.y),
+                static_cast<int>(tearEnd.x), static_cast<int>(tearEnd.y),
+                1, ColorRGBA(180, 210, 240, 100));
+            ShapeDrawer::filledCircle(static_cast<int>(tearEnd.x), static_cast<int>(tearEnd.y),
+                                       static_cast<int>(0.7f * s), ColorRGBA(170, 200, 235, 160));
+        }
+    }
+
+    // ---- EYEBROWS ----
+    for (int side = -1; side <= 1; side += 2) {
+        float browY = eyeY - 3.0f * s;
+        float innerOffset = expr.browAngle * 1.5f * s;
+        float outerOffset = -expr.browAngle * 0.8f * s;
+        int thickness = expr.isGrimacing ? 3 : 2;
+
+        // Multi-segment brow for natural shape
+        Vec2 b1 = rot(side * (eyeSpacing - 2.2f * s), browY - innerOffset);
+        Vec2 b2 = rot(side * (eyeSpacing - 0.5f * s), browY - innerOffset * 0.7f - 0.3f * s);
+        Vec2 b3 = rot(side * (eyeSpacing + 1.0f * s), browY - outerOffset * 0.5f - 0.2f * s);
+        Vec2 b4 = rot(side * (eyeSpacing + 2.5f * s), browY - outerOffset);
+
+        ShapeDrawer::thickLine(static_cast<int>(b1.x), static_cast<int>(b1.y),
+                                static_cast<int>(b2.x), static_cast<int>(b2.y), thickness, Colors::Hair);
+        ShapeDrawer::thickLine(static_cast<int>(b2.x), static_cast<int>(b2.y),
+                                static_cast<int>(b3.x), static_cast<int>(b3.y), thickness, Colors::Hair);
+        ShapeDrawer::thickLine(static_cast<int>(b3.x), static_cast<int>(b3.y),
+                                static_cast<int>(b4.x), static_cast<int>(b4.y),
+                                std::max(1, thickness - 1),
+                                ColorRGBA(Colors::Hair.r, Colors::Hair.g, Colors::Hair.b, 180));
+        // Individual brow hairs
+        for (int h = 0; h < 4; ++h) {
+            float t = (h + 0.5f) / 4.0f;
+            float bx = side * (eyeSpacing + (-2.0f + t * 4.2f) * s);
+            float by = browY - innerOffset * (1.0f - t) - outerOffset * t - 0.2f * s;
+            Vec2 hBase = rot(bx, by);
+            Vec2 hTip = rot(bx + side * 0.3f * s, by - 0.6f * s);
+            ShapeDrawer::line(static_cast<int>(hBase.x), static_cast<int>(hBase.y),
+                              static_cast<int>(hTip.x), static_cast<int>(hTip.y),
+                              ColorRGBA(Colors::Hair.r, Colors::Hair.g, Colors::Hair.b, 80));
+        }
+    }
+
+    // Worry lines
+    if (expr.browAngle > 0.3f) {
+        int lineCount = static_cast<int>(expr.browAngle * 4);
+        for (int i = 0; i < lineCount; ++i) {
+            float lineY = eyeY - (4.5f + i * 1.0f) * s;
+            Vec2 lL = rot(-2.8f * s, lineY);
+            Vec2 lC = rot(0, lineY - 0.3f * s);
+            Vec2 lR = rot(2.8f * s, lineY);
+            ShapeDrawer::line(static_cast<int>(lL.x), static_cast<int>(lL.y),
+                              static_cast<int>(lC.x), static_cast<int>(lC.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 45));
+            ShapeDrawer::line(static_cast<int>(lC.x), static_cast<int>(lC.y),
+                              static_cast<int>(lR.x), static_cast<int>(lR.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 40));
+        }
+    }
+
+    // Frown lines (between brows)
+    if (expr.browAngle < -0.2f || expr.isGrimacing) {
+        Vec2 fl1 = rot(-0.6f * s, eyeY - 3.5f * s);
+        Vec2 fl2 = rot(-0.4f * s, eyeY - 2.5f * s);
+        Vec2 fr1 = rot(0.6f * s, eyeY - 3.5f * s);
+        Vec2 fr2 = rot(0.4f * s, eyeY - 2.5f * s);
+        ShapeDrawer::line(static_cast<int>(fl1.x), static_cast<int>(fl1.y),
+                          static_cast<int>(fl2.x), static_cast<int>(fl2.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 50));
+        ShapeDrawer::line(static_cast<int>(fr1.x), static_cast<int>(fr1.y),
+                          static_cast<int>(fr2.x), static_cast<int>(fr2.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 50));
+    }
+
+    // ---- NOSE (detailed 3D) ----
+    // Nose bridge
+    Vec2 bridgeTop = rot(0, -1.5f * s);
+    Vec2 bridgeMid = rot(0, 0.5f * s);
+    Vec2 nTip = rot(0, 2.5f * s);
+    // Bridge shadow (both sides)
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 bs1 = rot(side * 0.5f * s, -1.0f * s);
+        Vec2 bs2 = rot(side * 0.6f * s, 1.5f * s);
+        ShapeDrawer::line(static_cast<int>(bs1.x), static_cast<int>(bs1.y),
+                          static_cast<int>(bs2.x), static_cast<int>(bs2.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 40));
+    }
+    // Bridge highlight
+    Vec2 bhl1 = rot(0, -0.5f * s);
+    Vec2 bhl2 = rot(0, 1.5f * s);
+    ShapeDrawer::line(static_cast<int>(bhl1.x), static_cast<int>(bhl1.y),
+                      static_cast<int>(bhl2.x), static_cast<int>(bhl2.y),
+                      ColorRGBA(255, 248, 240, 35));
+    // Nose tip bulb
+    ShapeDrawer::filledCircle(static_cast<int>(nTip.x), static_cast<int>(nTip.y),
+                               static_cast<int>(1.0f * s),
+                               ColorRGBA(Colors::Skin.r + 3, Colors::Skin.g, Colors::Skin.b - 2, 60));
+    // Nose tip highlight
+    Vec2 ntHL = rot(0.2f * s, 2.0f * s);
+    ShapeDrawer::filledCircle(static_cast<int>(ntHL.x), static_cast<int>(ntHL.y),
+                               static_cast<int>(0.35f * s), ColorRGBA(255, 248, 240, 35));
+    // Nostrils
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 nostril = rot(side * 1.0f * s, 2.8f * s);
+        ShapeDrawer::filledEllipse(static_cast<int>(nostril.x), static_cast<int>(nostril.y),
+                                    static_cast<int>(0.5f * s), static_cast<int>(0.35f * s),
+                                    ColorRGBA(Colors::SkinShadow.r - 20, Colors::SkinShadow.g - 18,
+                                              Colors::SkinShadow.b - 12, 100));
+        // Nostril rim
+        Vec2 noseWing = rot(side * 1.3f * s, 2.5f * s);
+        ShapeDrawer::line(static_cast<int>(nTip.x), static_cast<int>(nTip.y),
+                          static_cast<int>(noseWing.x), static_cast<int>(noseWing.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 60));
+        // Alar crease
+        Vec2 alar = rot(side * 1.5f * s, 2.3f * s);
+        ShapeDrawer::filledCircle(static_cast<int>(alar.x), static_cast<int>(alar.y),
+                                   static_cast<int>(0.45f * s),
+                                   ColorRGBA(Colors::Skin.r + 2, Colors::Skin.g, Colors::Skin.b - 1, 35));
+    }
+    // Broken nose
+    if (damageLevel > 0.6f) {
+        Vec2 nd = rot(1.0f * s * (damageLevel - 0.5f), 1.5f * s);
+        ShapeDrawer::filledCircle(static_cast<int>(nd.x), static_cast<int>(nd.y),
+                                   static_cast<int>(0.8f * s),
+                                   ColorRGBA(180, 60, 60, static_cast<uint8_t>(damageLevel * 150)));
+    }
+
+    // ---- PHILTRUM (groove between nose and upper lip) ----
+    Vec2 ph1 = rot(0, 3.0f * s);
+    Vec2 ph2 = rot(0, 4.0f * s);
+    ShapeDrawer::line(static_cast<int>(ph1.x), static_cast<int>(ph1.y),
+                      static_cast<int>(ph2.x), static_cast<int>(ph2.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+    // Philtrum ridges
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 pr1 = rot(side * 0.3f * s, 3.1f * s);
+        Vec2 pr2 = rot(side * 0.25f * s, 4.0f * s);
+        ShapeDrawer::line(static_cast<int>(pr1.x), static_cast<int>(pr1.y),
+                          static_cast<int>(pr2.x), static_cast<int>(pr2.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+    }
+
+    // ---- MOUTH (detailed) ----
+    float mouthY = 4.5f * s;
+    float mouthW = 2.5f * s;
+    float mouthOpen = expr.mouthOpenness;
+
+    // Upper lip cupid's bow
+    Vec2 cupidL = rot(-mouthW * 0.6f, mouthY - 0.2f * s);
+    Vec2 cupidPeakL = rot(-0.5f * s, mouthY - 0.5f * s);
+    Vec2 cupidCenter = rot(0, mouthY - 0.15f * s);
+    Vec2 cupidPeakR = rot(0.5f * s, mouthY - 0.5f * s);
+    Vec2 cupidR = rot(mouthW * 0.6f, mouthY - 0.2f * s);
+
+    if (mouthOpen < 0.05f) {
+        // Closed mouth - cupid's bow shape
+        ColorRGBA lipC = Colors::Lip;
+        ShapeDrawer::line(static_cast<int>(cupidL.x), static_cast<int>(cupidL.y),
+                          static_cast<int>(cupidPeakL.x), static_cast<int>(cupidPeakL.y), lipC);
+        ShapeDrawer::line(static_cast<int>(cupidPeakL.x), static_cast<int>(cupidPeakL.y),
+                          static_cast<int>(cupidCenter.x), static_cast<int>(cupidCenter.y), lipC);
+        ShapeDrawer::line(static_cast<int>(cupidCenter.x), static_cast<int>(cupidCenter.y),
+                          static_cast<int>(cupidPeakR.x), static_cast<int>(cupidPeakR.y), lipC);
+        ShapeDrawer::line(static_cast<int>(cupidPeakR.x), static_cast<int>(cupidPeakR.y),
+                          static_cast<int>(cupidR.x), static_cast<int>(cupidR.y), lipC);
+        // Lower lip
+        Vec2 lowerLipL = rot(-mouthW * 0.5f, mouthY + 0.3f * s + expr.mouthCurve * 0.3f * s);
+        Vec2 lowerLipC = rot(0, mouthY + 0.6f * s + expr.mouthCurve * 0.5f * s);
+        Vec2 lowerLipR = rot(mouthW * 0.5f, mouthY + 0.3f * s + expr.mouthCurve * 0.3f * s);
+        ShapeDrawer::line(static_cast<int>(lowerLipL.x), static_cast<int>(lowerLipL.y),
+                          static_cast<int>(lowerLipC.x), static_cast<int>(lowerLipC.y),
+                          ColorRGBA(lipC.r - 10, lipC.g - 8, lipC.b - 5, 180));
+        ShapeDrawer::line(static_cast<int>(lowerLipC.x), static_cast<int>(lowerLipC.y),
+                          static_cast<int>(lowerLipR.x), static_cast<int>(lowerLipR.y),
+                          ColorRGBA(lipC.r - 10, lipC.g - 8, lipC.b - 5, 180));
+        // Lip highlight
+        Vec2 lipHL = rot(-0.3f * s, mouthY + 0.4f * s);
+        ShapeDrawer::filledCircle(static_cast<int>(lipHL.x), static_cast<int>(lipHL.y),
+                                   static_cast<int>(0.3f * s), ColorRGBA(255, 240, 235, 25));
+        // Mouth corners (commissures)
+        for (int side2 = -1; side2 <= 1; side2 += 2) {
+            Vec2 corner = rot(side2 * mouthW * 0.65f, mouthY + 0.1f * s);
+            ShapeDrawer::filledCircle(static_cast<int>(corner.x), static_cast<int>(corner.y),
+                                       static_cast<int>(0.2f * s),
+                                       ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 40));
+        }
+    } else {
+        // Open mouth
+        float openH = mouthOpen * 2.8f * s;
+        Vec2 mouthCenter = rot(0, mouthY + 0.5f * s);
+        int mx = static_cast<int>(mouthCenter.x);
+        int my = static_cast<int>(mouthCenter.y);
+        // Mouth interior
+        ShapeDrawer::filledEllipse(mx, my,
+            static_cast<int>(mouthW * 0.85f), static_cast<int>(std::max(1.0f, openH)),
+            ColorRGBA(30, 10, 10, 235));
+        // Tongue
+        if (mouthOpen > 0.4f) {
+            ShapeDrawer::filledEllipse(mx, my + static_cast<int>(openH * 0.15f),
+                static_cast<int>(mouthW * 0.45f), static_cast<int>(openH * 0.3f),
+                ColorRGBA(190, 90, 90, 200));
+            // Tongue center line
+            ShapeDrawer::line(mx, my + static_cast<int>(openH * 0.05f),
+                              mx, my + static_cast<int>(openH * 0.35f),
+                              ColorRGBA(170, 70, 70, 80));
+        }
+        // Teeth
+        if (mouthOpen > 0.2f) {
+            // Upper teeth row
+            int teethY = my - static_cast<int>(openH * 0.35f);
+            int teethW = static_cast<int>(mouthW * 0.65f);
+            ShapeDrawer::filledEllipse(mx, teethY, teethW, static_cast<int>(openH * 0.2f),
+                                        ColorRGBA(240, 235, 225, 210));
+            // Individual tooth lines
+            for (int t = -2; t <= 2; ++t) {
+                int tx = mx + t * static_cast<int>(teethW * 0.3f);
+                ShapeDrawer::line(tx, teethY - static_cast<int>(openH * 0.15f),
+                                  tx, teethY + static_cast<int>(openH * 0.15f),
+                                  ColorRGBA(230, 225, 215, 50));
+            }
+            // Lower teeth
+            if (mouthOpen > 0.4f) {
+                int lTeethY = my + static_cast<int>(openH * 0.3f);
+                ShapeDrawer::filledEllipse(mx, lTeethY,
+                    static_cast<int>(teethW * 0.9f), static_cast<int>(openH * 0.15f),
+                    ColorRGBA(235, 230, 220, 180));
+            }
+        }
+        // Clenched teeth
+        if (expr.teethClenched && mouthOpen > 0.1f) {
+            ShapeDrawer::filledEllipse(mx, my, static_cast<int>(mouthW * 0.7f),
+                static_cast<int>(openH * 0.4f), ColorRGBA(235, 230, 220, 220));
+            ShapeDrawer::line(mx - static_cast<int>(mouthW * 0.6f), my,
+                              mx + static_cast<int>(mouthW * 0.6f), my,
+                              ColorRGBA(200, 195, 185, 180));
+            // Individual teeth
+            for (int t = -3; t <= 3; ++t) {
+                int tx = mx + t * static_cast<int>(mouthW * 0.15f);
+                ShapeDrawer::line(tx, my - static_cast<int>(openH * 0.3f),
+                                  tx, my + static_cast<int>(openH * 0.3f),
+                                  ColorRGBA(220, 215, 205, 40));
+            }
+        }
+        // Lip outline
+        ColorRGBA lipColor = Colors::Lip;
+        if (damageLevel > 0.3f) {
+            lipColor = ColorRGBA::lerp(lipColor, Colors::Blood, std::min(1.0f, damageLevel * 0.5f));
+        }
+        ShapeDrawer::ellipse(mx, my,
+            static_cast<int>(mouthW * 0.9f), static_cast<int>(std::max(1.0f, openH + 1)), lipColor);
+        // Upper lip
+        ShapeDrawer::ellipse(mx, my - static_cast<int>(openH * 0.3f),
+            static_cast<int>(mouthW * 0.75f), static_cast<int>(std::max(1.0f, openH * 0.3f)),
+            ColorRGBA(lipColor.r, lipColor.g, lipColor.b, 80));
+    }
+
+    // Blood from mouth
+    if (damageLevel > 0.4f) {
+        Vec2 bStart = rot(0.3f * s, mouthY + 1.5f * s);
+        Vec2 bMid = rot(0.4f * s, mouthY + 2.5f * s * damageLevel);
+        Vec2 bEnd = rot(0.5f * s, mouthY + 3.5f * s * damageLevel);
+        ShapeDrawer::thickLine(static_cast<int>(bStart.x), static_cast<int>(bStart.y),
+                                static_cast<int>(bMid.x), static_cast<int>(bMid.y), 1, Colors::Blood);
+        ShapeDrawer::line(static_cast<int>(bMid.x), static_cast<int>(bMid.y),
+                          static_cast<int>(bEnd.x), static_cast<int>(bEnd.y), Colors::Blood);
+    }
+    // Nosebleed
+    if (damageLevel > 0.5f) {
+        Vec2 nb1 = rot(0, 3.0f * s);
+        Vec2 nb2 = rot(0.2f * s, 4.0f * s + damageLevel * 2.0f * s);
+        ShapeDrawer::thickLine(static_cast<int>(nb1.x), static_cast<int>(nb1.y),
+                                static_cast<int>(nb2.x), static_cast<int>(nb2.y), 1, Colors::BrightBlood);
+    }
+}
+
+// ============================================================================
+// NECK - Detailed anatomy
+// ============================================================================
+void HumanRenderer::renderNeck(SDL_Renderer* renderer, const BodyPart& neck) {
+    ColorRGBA skinColor = getSkinColor(neck);
+    Vec2 pos = neck.getPosition();
+    float angle = neck.getAngle();
+    float w = neck.getWidth() * PIXELS_PER_METER;
+    float h = neck.getHeight() * PIXELS_PER_METER;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    // Neck shape - 12 point trapezoid wider at bottom
+    float topW = w * 0.9f;
+    float midW = w * 1.0f;
+    float botW = w * 1.25f;
+    float hh = h / 2.0f;
+
+    float xoffs[12] = {
+        -topW/2, -topW*0.35f, 0, topW*0.35f, topW/2,
+        midW/2, botW/2, botW*0.35f, 0,
+        -botW*0.35f, -botW/2, -midW/2
+    };
+    float yoffs[12] = {
+        -hh, -hh, -hh, -hh, -hh,
+        0, hh, hh, hh, hh, hh, 0
+    };
+
+    ColorRGBA neckColor = applyAmbientOcclusion(skinColor, 0.15f);
+    ColorRGBA litColor = applyLighting(neckColor, -sinA, -cosA);
+    drawOrganicShape(pos, angle, xoffs, yoffs, 12, litColor);
+
+    // Sternocleidomastoid muscles
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 scmTop = rot(side * w * 0.15f, -hh * 0.9f);
+        Vec2 scmMid = rot(side * w * 0.3f, 0);
+        Vec2 scmBot = rot(side * w * 0.45f, hh * 0.9f);
+        ShapeDrawer::line(static_cast<int>(scmTop.x), static_cast<int>(scmTop.y),
+                          static_cast<int>(scmMid.x), static_cast<int>(scmMid.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 35));
+        ShapeDrawer::line(static_cast<int>(scmMid.x), static_cast<int>(scmMid.y),
+                          static_cast<int>(scmBot.x), static_cast<int>(scmBot.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 30));
+        // Muscle highlight
+        Vec2 mhl = rot(side * w * 0.1f, -hh * 0.3f);
+        ShapeDrawer::line(static_cast<int>(mhl.x), static_cast<int>(mhl.y),
+                          static_cast<int>(scmMid.x), static_cast<int>(scmMid.y),
+                          ColorRGBA(Colors::SkinHighlight.r, Colors::SkinHighlight.g, Colors::SkinHighlight.b, 18));
+    }
+
+    // Trapezius hint at sides
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 trap = rot(side * w * 0.5f, hh * 0.5f);
+        ShapeDrawer::filledCircle(static_cast<int>(trap.x), static_cast<int>(trap.y),
+                                   static_cast<int>(w * 0.2f),
+                                   ColorRGBA(skinColor.r - 3, skinColor.g - 2, skinColor.b - 1, 25));
+    }
+
+    // Adam's apple (thyroid cartilage)
+    Vec2 adam = rot(0, -hh * 0.1f);
+    ShapeDrawer::filledEllipse(static_cast<int>(adam.x), static_cast<int>(adam.y),
+                                static_cast<int>(w * 0.12f), static_cast<int>(w * 0.18f),
+                                ColorRGBA(skinColor.r - 5, skinColor.g - 5, skinColor.b - 3, 55));
+    // Thyroid cartilage highlight
+    Vec2 adamHL = rot(-0.5f, -hh * 0.15f);
+    ShapeDrawer::filledCircle(static_cast<int>(adamHL.x), static_cast<int>(adamHL.y),
+                               static_cast<int>(w * 0.06f), ColorRGBA(255, 248, 240, 20));
+
+    // Throat veins
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 jv1 = rot(side * w * 0.22f, -hh * 0.6f);
+        Vec2 jv2 = rot(side * w * 0.28f, -hh * 0.1f);
+        Vec2 jv3 = rot(side * w * 0.32f, hh * 0.5f);
+        ShapeDrawer::line(static_cast<int>(jv1.x), static_cast<int>(jv1.y),
+                          static_cast<int>(jv2.x), static_cast<int>(jv2.y),
+                          ColorRGBA(130, 155, 185, 15));
+        ShapeDrawer::line(static_cast<int>(jv2.x), static_cast<int>(jv2.y),
+                          static_cast<int>(jv3.x), static_cast<int>(jv3.y),
+                          ColorRGBA(130, 155, 185, 12));
+    }
+
+    // Skin folds at base
+    for (int i = 0; i < 2; ++i) {
+        float foldY = hh * (0.5f + i * 0.25f);
+        Vec2 fL = rot(-w * 0.35f, foldY);
+        Vec2 fR = rot(w * 0.35f, foldY);
+        ShapeDrawer::line(static_cast<int>(fL.x), static_cast<int>(fL.y),
+                          static_cast<int>(fR.x), static_cast<int>(fR.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+    }
+
+    renderWounds(renderer, neck);
+}
+
+// ============================================================================
+// TORSO - Massive detail with muscles, ribs, anatomy
+// ============================================================================
+void HumanRenderer::renderTorso(SDL_Renderer* renderer, const BodyPart& part, bool isUpper) {
+    ColorRGBA skinColor = getSkinColor(part);
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float swell = 1.0f + part.getSwelling() * 0.15f;
+    w *= swell; h *= swell;
+
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+    float hh = h / 2.0f;
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    // 16-point organic torso shape
+    float topW, midW, bottomW, shoulderW;
+    if (isUpper) {
+        topW = w * 0.85f;      // Neck base
+        shoulderW = w * 1.05f;  // Shoulders
+        midW = w * 1.0f;       // Chest
+        bottomW = w * 0.8f;    // Waist
+    } else {
+        topW = w * 0.8f;       // Waist
+        shoulderW = w * 0.85f;
+        midW = w * 0.92f;      // Belly
+        bottomW = w * 0.98f;   // Hips
+    }
+
+    // 16 points for smooth organic shape
+    const int N = 16;
+    float xo[N], yo[N];
+    // Right side (top to bottom)
+    xo[0] = -topW/2;     yo[0] = -hh;
+    xo[1] = -topW*0.3f;  yo[1] = -hh;
+    xo[2] = topW*0.3f;   yo[2] = -hh;
+    xo[3] = topW/2;      yo[3] = -hh;
+    xo[4] = shoulderW/2; yo[4] = -hh*0.6f;
+    xo[5] = midW/2;      yo[5] = -hh*0.15f;
+    xo[6] = midW/2*0.97f;yo[6] = hh*0.2f;
+    xo[7] = bottomW/2;   yo[7] = hh;
+    // Left side (bottom to top)
+    xo[8]  = bottomW*0.3f;  yo[8]  = hh;
+    xo[9]  = -bottomW*0.3f; yo[9]  = hh;
+    xo[10] = -bottomW/2;    yo[10] = hh;
+    xo[11] = -midW/2*0.97f; yo[11] = hh*0.2f;
+    xo[12] = -midW/2;       yo[12] = -hh*0.15f;
+    xo[13] = -shoulderW/2;  yo[13] = -hh*0.6f;
+    xo[14] = -topW/2*0.98f; yo[14] = -hh*0.85f;
+    xo[15] = -topW/2;       yo[15] = -hh*0.5f;
+
+    // Main torso
+    ColorRGBA litColor = applyLighting(skinColor, -sinA * 0.3f, -cosA * 0.7f);
+    drawOrganicShape(pos, angle, xo, yo, N, litColor);
+
+    // --- SHADOW SIDE (right for depth) ---
+    {
+        float sx[4] = {midW*0.15f, midW*0.48f, bottomW*0.45f, midW*0.1f};
+        float sy[4] = {-hh, -hh*0.15f, hh, hh};
+        drawOrganicShape(pos, angle, sx, sy, 4, ColorRGBA(0, 0, 0, 16));
+    }
+
+    // --- HIGHLIGHT STRIP (left for 3D) ---
+    {
+        float hx[4] = {-midW*0.48f, -midW*0.28f, -bottomW*0.23f, -bottomW*0.42f};
+        float hy[4] = {-hh*0.5f, -hh*0.5f, hh*0.5f, hh*0.5f};
+        drawOrganicShape(pos, angle, hx, hy, 4,
+                          ColorRGBA(255, 245, 235, static_cast<uint8_t>(m_specularStrength * 40)));
+    }
+
+    if (isUpper) {
+        // ---- COLLARBONES ----
+        for (int side = -1; side <= 1; side += 2) {
+            Vec2 cStart = rot(0, -hh * 0.88f);
+            Vec2 cMid = rot(side * topW * 0.25f, -hh * 0.82f);
+            Vec2 cEnd = rot(side * topW * 0.48f, -hh * 0.68f);
+            ShapeDrawer::thickLine(static_cast<int>(cStart.x), static_cast<int>(cStart.y),
+                                    static_cast<int>(cMid.x), static_cast<int>(cMid.y),
+                                    1, ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 45));
+            ShapeDrawer::line(static_cast<int>(cMid.x), static_cast<int>(cMid.y),
+                              static_cast<int>(cEnd.x), static_cast<int>(cEnd.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 40));
+            // Collarbone highlight on top edge
+            Vec2 chl = rot(side * topW * 0.2f, -hh * 0.9f);
+            ShapeDrawer::filledCircle(static_cast<int>(chl.x), static_cast<int>(chl.y),
+                                       static_cast<int>(w * 0.04f),
+                                       ColorRGBA(255, 248, 240, 20));
+        }
+        // Suprasternal notch
+        Vec2 ssn = rot(0, -hh * 0.92f);
+        ShapeDrawer::filledCircle(static_cast<int>(ssn.x), static_cast<int>(ssn.y),
+                                   static_cast<int>(w * 0.04f),
+                                   ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 55));
+
+        // ---- PECTORAL MUSCLES (detailed) ----
+        for (int side = -1; side <= 1; side += 2) {
+            // Pec outline
+            Vec2 p1 = rot(side * w * 0.05f, -hh * 0.7f);
+            Vec2 p2 = rot(side * w * 0.4f, -hh * 0.5f);
+            Vec2 p3 = rot(side * w * 0.42f, -hh * 0.1f);
+            Vec2 p4 = rot(side * w * 0.3f, hh * 0.1f);
+            Vec2 p5 = rot(side * w * 0.05f, -hh * 0.15f);
+            ShapeDrawer::line(static_cast<int>(p1.x), static_cast<int>(p1.y),
+                              static_cast<int>(p2.x), static_cast<int>(p2.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 28));
+            ShapeDrawer::line(static_cast<int>(p2.x), static_cast<int>(p2.y),
+                              static_cast<int>(p3.x), static_cast<int>(p3.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 22));
+            ShapeDrawer::line(static_cast<int>(p3.x), static_cast<int>(p3.y),
+                              static_cast<int>(p4.x), static_cast<int>(p4.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+            // Pec mass fill (subtle)
+            float pecX[5] = {side*w*0.1f, side*w*0.38f, side*w*0.4f, side*w*0.28f, side*w*0.1f};
+            float pecY[5] = {-hh*0.6f, -hh*0.45f, -hh*0.05f, hh*0.05f, -hh*0.1f};
+            drawOrganicShape(pos, angle, pecX, pecY, 5,
+                              ColorRGBA(litColor.r - 2, litColor.g - 1, litColor.b, static_cast<uint8_t>(15)));
+            // Pec highlight
+            Vec2 pecHL = rot(side * w * 0.2f, -hh * 0.35f);
+            ShapeDrawer::filledCircle(static_cast<int>(pecHL.x), static_cast<int>(pecHL.y),
+                                       static_cast<int>(w * 0.1f),
+                                       ColorRGBA(255, 248, 240, 12));
+        }
+
+        // Sternum line
+        Vec2 stTop = rot(0, -hh * 0.65f);
+        Vec2 stBot = rot(0, hh * 0.15f);
+        ShapeDrawer::line(static_cast<int>(stTop.x), static_cast<int>(stTop.y),
+                          static_cast<int>(stBot.x), static_cast<int>(stBot.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+
+        // ---- NIPPLES ----
+        for (int side = -1; side <= 1; side += 2) {
+            Vec2 nipple = rot(side * w * 0.25f, hh * 0.1f);
+            int nx = static_cast<int>(nipple.x);
+            int ny = static_cast<int>(nipple.y);
+            // Areola
+            ShapeDrawer::filledCircle(nx, ny, 3, ColorRGBA(195, 145, 130, 50));
+            // Nipple
+            ShapeDrawer::filledCircle(nx, ny, 2, ColorRGBA(195, 145, 130, 160));
+            // Areola texture
+            ShapeDrawer::circle(nx, ny, 3, ColorRGBA(190, 140, 125, 35));
+        }
+
+        // ---- SERRATUS ANTERIOR (rib-like muscles on sides) ----
+        for (int side = -1; side <= 1; side += 2) {
+            for (int i = 0; i < 3; ++i) {
+                float sy2 = -hh * 0.2f + i * hh * 0.35f;
+                Vec2 sStart = rot(side * w * 0.45f, sy2);
+                Vec2 sEnd = rot(side * w * 0.3f, sy2 + hh * 0.15f);
+                ShapeDrawer::line(static_cast<int>(sStart.x), static_cast<int>(sStart.y),
+                                  static_cast<int>(sEnd.x), static_cast<int>(sEnd.y),
+                                  ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 16));
+            }
+        }
+
+        // ---- RIBCAGE (visible through skin) ----
+        for (int i = 0; i < 4; ++i) {
+            float ribY = -hh * 0.3f + i * hh * 0.25f;
+            for (int side = -1; side <= 1; side += 2) {
+                Vec2 rInner = rot(side * w * 0.08f, ribY);
+                Vec2 rOuter = rot(side * w * 0.4f, ribY + hh * 0.05f);
+                ShapeDrawer::line(static_cast<int>(rInner.x), static_cast<int>(rInner.y),
+                                  static_cast<int>(rOuter.x), static_cast<int>(rOuter.y),
+                                  ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 12));
+            }
+        }
+
+        // Ribs more visible when damaged
+        if (part.getBruiseLevel() > 0.4f) {
+            for (int i = 0; i < 4; ++i) {
+                float ribY = -hh * 0.2f + i * hh * 0.3f;
+                Vec2 rL = rot(-w * 0.38f, ribY);
+                Vec2 rR = rot(w * 0.38f, ribY);
+                ShapeDrawer::line(static_cast<int>(rL.x), static_cast<int>(rL.y),
+                                  static_cast<int>(rR.x), static_cast<int>(rR.y),
+                                  ColorRGBA(Colors::Bone.r, Colors::Bone.g, Colors::Bone.b,
+                                            static_cast<uint8_t>(part.getBruiseLevel() * 35)));
+            }
+        }
+
+        // ---- CHEST HAIR (subtle) ----
+        for (int i = 0; i < 8; ++i) {
+            float hx2 = randomFloat(-w * 0.2f, w * 0.2f);
+            float hy2 = randomFloat(-hh * 0.5f, hh * 0.1f);
+            Vec2 hBase = rot(hx2, hy2);
+            Vec2 hTip = rot(hx2 + randomFloat(-1, 1), hy2 + randomFloat(1, 3));
+            ShapeDrawer::line(static_cast<int>(hBase.x), static_cast<int>(hBase.y),
+                              static_cast<int>(hTip.x), static_cast<int>(hTip.y),
+                              ColorRGBA(Colors::Hair.r, Colors::Hair.g, Colors::Hair.b, 20));
+        }
+
+    } else {
+        // ---- LOWER TORSO (abdomen) ----
+
+        // Linea alba (center line)
+        Vec2 laTop = rot(0, -hh * 0.8f);
+        Vec2 laBot = rot(0, hh * 0.5f);
+        ShapeDrawer::line(static_cast<int>(laTop.x), static_cast<int>(laTop.y),
+                          static_cast<int>(laBot.x), static_cast<int>(laBot.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+
+        // ---- ABDOMINAL MUSCLES (6-pack) ----
+        for (int row = 0; row < 3; ++row) {
+            float abY = -hh * 0.55f + row * hh * 0.38f;
+            // Horizontal separation
+            Vec2 abL = rot(-w * 0.28f, abY);
+            Vec2 abR = rot(w * 0.28f, abY);
+            ShapeDrawer::line(static_cast<int>(abL.x), static_cast<int>(abL.y),
+                              static_cast<int>(abR.x), static_cast<int>(abR.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+            // Individual ab blocks
+            for (int side = -1; side <= 1; side += 2) {
+                float abBlockX[4] = {side*w*0.04f, side*w*0.25f, side*w*0.24f, side*w*0.04f};
+                float abBlockY[4] = {abY+hh*0.02f, abY+hh*0.03f, abY+hh*0.33f, abY+hh*0.33f};
+                drawOrganicShape(pos, angle, abBlockX, abBlockY, 4,
+                                  ColorRGBA(litColor.r - 2, litColor.g - 1, litColor.b, 10));
+                // Block highlight
+                Vec2 abHL = rot(side * w * 0.13f, abY + hh * 0.15f);
+                ShapeDrawer::filledCircle(static_cast<int>(abHL.x), static_cast<int>(abHL.y),
+                                           static_cast<int>(w * 0.05f),
+                                           ColorRGBA(255, 248, 240, 8));
+            }
+        }
+
+        // ---- OBLIQUE MUSCLES (V-line) ----
+        for (int side = -1; side <= 1; side += 2) {
+            Vec2 oTop = rot(side * w * 0.35f, -hh * 0.3f);
+            Vec2 oMid = rot(side * w * 0.3f, hh * 0.2f);
+            Vec2 oBot = rot(side * w * 0.2f, hh * 0.7f);
+            ShapeDrawer::line(static_cast<int>(oTop.x), static_cast<int>(oTop.y),
+                              static_cast<int>(oMid.x), static_cast<int>(oMid.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 20));
+            ShapeDrawer::line(static_cast<int>(oMid.x), static_cast<int>(oMid.y),
+                              static_cast<int>(oBot.x), static_cast<int>(oBot.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 16));
+        }
+
+        // ---- NAVEL (detailed) ----
+        Vec2 navel = rot(0, -hh * 0.15f);
+        int nvx = static_cast<int>(navel.x);
+        int nvy = static_cast<int>(navel.y);
+        // Navel depression
+        ShapeDrawer::filledEllipse(nvx, nvy, 2, 3,
+                                    ColorRGBA(Colors::SkinShadow.r - 10, Colors::SkinShadow.g - 8, Colors::SkinShadow.b - 5, 80));
+        // Rim
+        ShapeDrawer::ellipse(nvx, nvy, 2, 3, ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 50));
+        // Highlight on top
+        ShapeDrawer::filledCircle(nvx, nvy - 2, 1, ColorRGBA(255, 248, 240, 20));
+
+        // ---- HIP BONES (iliac crests) ----
+        for (int side = -1; side <= 1; side += 2) {
+            Vec2 hStart = rot(side * w * 0.12f, hh * 0.15f);
+            Vec2 hMid = rot(side * w * 0.32f, hh * 0.4f);
+            Vec2 hEnd = rot(side * w * 0.42f, hh * 0.7f);
+            ShapeDrawer::line(static_cast<int>(hStart.x), static_cast<int>(hStart.y),
+                              static_cast<int>(hMid.x), static_cast<int>(hMid.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+            ShapeDrawer::line(static_cast<int>(hMid.x), static_cast<int>(hMid.y),
+                              static_cast<int>(hEnd.x), static_cast<int>(hEnd.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 20));
+        }
+
+        // ---- HAPPY TRAIL ----
+        for (int i = 0; i < 5; ++i) {
+            float trY = -hh * 0.1f + i * hh * 0.18f;
+            Vec2 tr = rot(randomFloat(-0.5f, 0.5f), trY);
+            ShapeDrawer::line(static_cast<int>(tr.x), static_cast<int>(tr.y),
+                              static_cast<int>(tr.x), static_cast<int>(tr.y) + 2,
+                              ColorRGBA(Colors::Hair.r, Colors::Hair.g, Colors::Hair.b, 15));
+        }
+    }
+
+    // ---- SKIN TEXTURE (subtle pores) ----
+    for (int i = 0; i < 15; ++i) {
+        float px = randomFloat(-w * 0.4f, w * 0.4f);
+        float py = randomFloat(-hh * 0.8f, hh * 0.8f);
+        Vec2 pore = rot(px, py);
+        ShapeDrawer::filledCircle(static_cast<int>(pore.x), static_cast<int>(pore.y),
+                                   0, ColorRGBA(litColor.r - 4, litColor.g - 3, litColor.b - 2, 12));
+    }
+
+    // Torso outline
+    ColorRGBA outline = skinColor;
+    outline.r = static_cast<uint8_t>(std::max(0, outline.r - 28));
+    outline.g = static_cast<uint8_t>(std::max(0, outline.g - 28));
+    outline.b = static_cast<uint8_t>(std::max(0, outline.b - 28));
+    outline.a = 55;
+    // Draw outline using the 16-point shape
+    Sint16 ovx[N], ovy[N];
+    for (int i = 0; i < N; ++i) {
+        float rx = xo[i] * cosA - yo[i] * sinA;
+        float ry = xo[i] * sinA + yo[i] * cosA;
+        ovx[i] = static_cast<Sint16>(pos.x + rx);
+        ovy[i] = static_cast<Sint16>(pos.y + ry);
+    }
+    ShapeDrawer::polygon(ovx, ovy, N, outline);
+
+    renderWounds(renderer, part);
+}
+
+// ============================================================================
+// UPPER ARM - Detailed muscles
+// ============================================================================
+void HumanRenderer::renderUpperArm(SDL_Renderer* renderer, const BodyPart& part) {
+    ColorRGBA skinColor = getSkinColor(part);
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float swell = 1.0f + part.getSwelling() * 0.2f;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+    float hh = h / 2.0f;
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    // 12-point organic arm shape with deltoid cap and bicep bulge
+    float deltoidW = w * 1.35f * swell;
+    float bicepW = w * 1.4f * swell;
+    float midW = w * 1.15f * swell;
+    float elbowW = w * 0.9f * swell;
+    h *= swell;
+    hh = h / 2.0f;
+
+    const int N = 12;
+    float xo[N] = {
+        -deltoidW*0.45f, 0, deltoidW*0.45f,     // top (deltoid cap)
+        bicepW/2, midW/2, elbowW/2,             // right: bicep peak, mid, elbow
+        elbowW*0.3f, -elbowW*0.3f,              // bottom
+        -elbowW/2, -midW/2, -bicepW/2,          // left: elbow, mid, bicep
+        -deltoidW*0.45f                          // back to top
+    };
+    float yo[N] = {
+        -hh, -hh*1.05f, -hh,                     // top
+        -hh*0.3f, hh*0.15f, hh,                  // right
+        hh, hh,                                    // bottom
+        hh, hh*0.15f, -hh*0.3f,                  // left
+        -hh                                        // back
+    };
+
+    ColorRGBA litColor = applyLighting(skinColor, -sinA, -cosA);
+    drawOrganicShape(pos, angle, xo, yo, N, litColor);
+
+    // Deltoid muscle cap highlight
+    Vec2 deltHL = rot(0, -hh * 0.8f);
+    ShapeDrawer::filledCircle(static_cast<int>(deltHL.x), static_cast<int>(deltHL.y),
+                               static_cast<int>(w * 0.3f * swell),
+                               ColorRGBA(litColor.r + 3, litColor.g + 2, litColor.b + 1, 20));
+
+    // Bicep peak highlight
+    Vec2 bicepHL = rot(w * 0.15f * swell, -hh * 0.2f);
+    ShapeDrawer::filledCircle(static_cast<int>(bicepHL.x), static_cast<int>(bicepHL.y),
+                               static_cast<int>(w * 0.25f * swell),
+                               ColorRGBA(255, 248, 240, 15));
+
+    // Bicep/tricep separation line
+    Vec2 sepTop = rot(0, -hh * 0.5f);
+    Vec2 sepBot = rot(0, hh * 0.3f);
+    ShapeDrawer::line(static_cast<int>(sepTop.x), static_cast<int>(sepTop.y),
+                      static_cast<int>(sepBot.x), static_cast<int>(sepBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 20));
+
+    // Tricep shadow (back of arm)
+    Vec2 triTop = rot(-w * 0.2f * swell, -hh * 0.35f);
+    Vec2 triMid = rot(-w * 0.22f * swell, hh * 0.05f);
+    Vec2 triBot = rot(-w * 0.15f * swell, hh * 0.35f);
+    ShapeDrawer::line(static_cast<int>(triTop.x), static_cast<int>(triTop.y),
+                      static_cast<int>(triMid.x), static_cast<int>(triMid.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+    ShapeDrawer::line(static_cast<int>(triMid.x), static_cast<int>(triMid.y),
+                      static_cast<int>(triBot.x), static_cast<int>(triBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 15));
+
+    // Bicep vein
+    Vec2 vTop = rot(w * -0.1f * swell, -hh * 0.35f);
+    Vec2 vMid = rot(w * -0.08f * swell, hh * 0.05f);
+    Vec2 vBot = rot(w * -0.06f * swell, hh * 0.35f);
+    ShapeDrawer::line(static_cast<int>(vTop.x), static_cast<int>(vTop.y),
+                      static_cast<int>(vMid.x), static_cast<int>(vMid.y),
+                      ColorRGBA(130, 160, 190, 18));
+    ShapeDrawer::line(static_cast<int>(vMid.x), static_cast<int>(vMid.y),
+                      static_cast<int>(vBot.x), static_cast<int>(vBot.y),
+                      ColorRGBA(130, 160, 190, 14));
+
+    // Lateral head deltoid line
+    Vec2 ldTop = rot(w * 0.3f * swell, -hh * 0.7f);
+    Vec2 ldBot = rot(w * 0.2f * swell, -hh * 0.2f);
+    ShapeDrawer::line(static_cast<int>(ldTop.x), static_cast<int>(ldTop.y),
+                      static_cast<int>(ldBot.x), static_cast<int>(ldBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 15));
+
+    // Skin texture
+    for (int i = 0; i < 6; ++i) {
+        float px = randomFloat(-w*0.3f, w*0.3f) * swell;
+        float py = randomFloat(-hh*0.7f, hh*0.7f);
+        Vec2 pore = rot(px, py);
+        ShapeDrawer::filledCircle(static_cast<int>(pore.x), static_cast<int>(pore.y),
+                                   0, ColorRGBA(litColor.r - 3, litColor.g - 2, litColor.b - 1, 10));
+    }
+
+    // Outline
+    ColorRGBA outline = skinColor;
+    outline.r = static_cast<uint8_t>(std::max(0, outline.r - 25));
+    outline.g = static_cast<uint8_t>(std::max(0, outline.g - 25));
+    outline.b = static_cast<uint8_t>(std::max(0, outline.b - 25));
+    outline.a = 45;
+    Sint16 ovx[N], ovy[N];
+    for (int i = 0; i < N; ++i) {
+        float rx = xo[i] * cosA - yo[i] * sinA;
+        float ry = xo[i] * sinA + yo[i] * cosA;
+        ovx[i] = static_cast<Sint16>(pos.x + rx);
+        ovy[i] = static_cast<Sint16>(pos.y + ry);
+    }
+    ShapeDrawer::polygon(ovx, ovy, N, outline);
+
+    renderWounds(renderer, part);
+}
+
+// ============================================================================
+// LOWER ARM (forearm) - Detailed
+// ============================================================================
+void HumanRenderer::renderLowerArm(SDL_Renderer* renderer, const BodyPart& part) {
+    ColorRGBA skinColor = getSkinColor(part);
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float swell = 1.0f + part.getSwelling() * 0.15f;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+    float hh = h / 2.0f;
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    // 10-point organic forearm (wider at top, tapers to wrist)
+    float topW = w * 1.1f * swell;
+    float forearmW = w * 1.2f * swell;  // Forearm muscle bulk
+    float midW = w * 1.0f * swell;
+    float wristW = w * 0.75f * swell;
+
+    const int N = 10;
+    float xo[N] = {-topW/2, topW/2, forearmW/2, midW/2, wristW/2,
+                    wristW*0.2f, -wristW*0.2f, -wristW/2, -midW/2, -forearmW/2};
+    float yo[N] = {-hh, -hh, -hh*0.35f, hh*0.2f, hh,
+                    hh, hh, hh, hh*0.2f, -hh*0.35f};
+
+    ColorRGBA litColor = applyLighting(skinColor, -sinA, -cosA);
+    drawOrganicShape(pos, angle, xo, yo, N, litColor);
+
+    // Brachioradialis muscle line
+    Vec2 brTop = rot(w * 0.12f * swell, -hh * 0.7f);
+    Vec2 brMid = rot(w * 0.18f * swell, -hh * 0.1f);
+    Vec2 brBot = rot(w * 0.1f * swell, hh * 0.4f);
+    ShapeDrawer::line(static_cast<int>(brTop.x), static_cast<int>(brTop.y),
+                      static_cast<int>(brMid.x), static_cast<int>(brMid.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 22));
+    ShapeDrawer::line(static_cast<int>(brMid.x), static_cast<int>(brMid.y),
+                      static_cast<int>(brBot.x), static_cast<int>(brBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+
+    // Flexor muscle line (inner forearm)
+    Vec2 flTop = rot(-w * 0.08f * swell, -hh * 0.5f);
+    Vec2 flBot = rot(-w * 0.05f * swell, hh * 0.5f);
+    ShapeDrawer::line(static_cast<int>(flTop.x), static_cast<int>(flTop.y),
+                      static_cast<int>(flBot.x), static_cast<int>(flBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 16));
+
+    // Ulna ridge (bone along outer forearm)
+    Vec2 ulTop = rot(w * 0.05f * swell, -hh * 0.2f);
+    Vec2 ulBot = rot(w * 0.02f * swell, hh * 0.8f);
+    ShapeDrawer::line(static_cast<int>(ulTop.x), static_cast<int>(ulTop.y),
+                      static_cast<int>(ulBot.x), static_cast<int>(ulBot.y),
+                      ColorRGBA(Colors::SkinHighlight.r, Colors::SkinHighlight.g, Colors::SkinHighlight.b, 15));
+
+    // Wrist tendons
+    for (int i = 0; i < 3; ++i) {
+        float tx = (-1 + i) * wristW * 0.2f;
+        Vec2 tTop = rot(tx, hh * 0.5f);
+        Vec2 tBot = rot(tx, hh * 0.95f);
+        ShapeDrawer::line(static_cast<int>(tTop.x), static_cast<int>(tTop.y),
+                          static_cast<int>(tBot.x), static_cast<int>(tBot.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 14));
+    }
+
+    // Wrist bone (ulnar styloid)
+    Vec2 wristBone = rot(wristW * 0.35f, hh * 0.85f);
+    ShapeDrawer::filledCircle(static_cast<int>(wristBone.x), static_cast<int>(wristBone.y),
+                               static_cast<int>(wristW * 0.15f),
+                               ColorRGBA(skinColor.r + 5, skinColor.g + 3, skinColor.b + 2, 45));
+
+    // Inner wrist veins (detailed)
+    Vec2 wv1 = rot(-w * 0.12f * swell, -hh * 0.2f);
+    Vec2 wv2 = rot(-w * 0.15f * swell, hh * 0.3f);
+    Vec2 wv3 = rot(-w * 0.1f * swell, hh * 0.7f);
+    ShapeDrawer::line(static_cast<int>(wv1.x), static_cast<int>(wv1.y),
+                      static_cast<int>(wv2.x), static_cast<int>(wv2.y),
+                      ColorRGBA(120, 150, 180, 18));
+    ShapeDrawer::line(static_cast<int>(wv2.x), static_cast<int>(wv2.y),
+                      static_cast<int>(wv3.x), static_cast<int>(wv3.y),
+                      ColorRGBA(120, 150, 180, 15));
+    // Branch vein
+    Vec2 bv = rot(-w * 0.05f * swell, hh * 0.5f);
+    ShapeDrawer::line(static_cast<int>(wv2.x), static_cast<int>(wv2.y),
+                      static_cast<int>(bv.x), static_cast<int>(bv.y),
+                      ColorRGBA(120, 150, 180, 12));
+
+    // Arm hair
+    for (int i = 0; i < 5; ++i) {
+        float ahx = randomFloat(-w*0.25f, w*0.25f) * swell;
+        float ahy = randomFloat(-hh*0.6f, hh*0.5f);
+        Vec2 hBase = rot(ahx, ahy);
+        Vec2 hTip = rot(ahx + randomFloat(-0.5f, 0.5f), ahy + randomFloat(1, 2.5f));
+        ShapeDrawer::line(static_cast<int>(hBase.x), static_cast<int>(hBase.y),
+                          static_cast<int>(hTip.x), static_cast<int>(hTip.y),
+                          ColorRGBA(Colors::Hair.r, Colors::Hair.g, Colors::Hair.b, 14));
+    }
+
+    // Skin folds at elbow area (top)
+    Vec2 efL = rot(-topW * 0.3f, -hh * 0.85f);
+    Vec2 efR = rot(topW * 0.3f, -hh * 0.85f);
+    ShapeDrawer::line(static_cast<int>(efL.x), static_cast<int>(efL.y),
+                      static_cast<int>(efR.x), static_cast<int>(efR.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 20));
+
+    renderWounds(renderer, part);
+}
+
+// ============================================================================
+// HAND - Detailed with fingers, knuckles, nails
+// ============================================================================
+void HumanRenderer::renderHand(SDL_Renderer* renderer, const BodyPart& part) {
+    ColorRGBA skinColor = getSkinColor(part);
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    ColorRGBA litColor = applyLighting(skinColor, cosA, -sinA);
+    ColorRGBA palmColor = skinVariation(litColor, 0.8f, 0.3f);
+
+    // Palm - slightly rounded rectangle
+    float palmH = h * 0.6f;
+    const int palmN = 8;
+    float px[palmN] = {-w*0.45f, -w*0.3f, w*0.3f, w*0.45f, w*0.42f, w*0.3f, -w*0.3f, -w*0.42f};
+    float py[palmN] = {-palmH*0.4f, -palmH*0.5f, -palmH*0.5f, -palmH*0.4f,
+                        palmH*0.4f, palmH*0.5f, palmH*0.5f, palmH*0.4f};
+    drawOrganicShape(pos, angle, px, py, palmN, palmColor);
+
+    // Palm lines
+    // Heart line
+    Vec2 hlStart = rot(-w * 0.3f, -palmH * 0.15f);
+    Vec2 hlMid = rot(0, -palmH * 0.25f);
+    Vec2 hlEnd = rot(w * 0.25f, -palmH * 0.1f);
+    ShapeDrawer::line(static_cast<int>(hlStart.x), static_cast<int>(hlStart.y),
+                      static_cast<int>(hlMid.x), static_cast<int>(hlMid.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+    ShapeDrawer::line(static_cast<int>(hlMid.x), static_cast<int>(hlMid.y),
+                      static_cast<int>(hlEnd.x), static_cast<int>(hlEnd.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 22));
+    // Head line
+    Vec2 headL = rot(-w * 0.3f, palmH * 0.05f);
+    Vec2 headR = rot(w * 0.2f, palmH * 0.1f);
+    ShapeDrawer::line(static_cast<int>(headL.x), static_cast<int>(headL.y),
+                      static_cast<int>(headR.x), static_cast<int>(headR.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 20));
+    // Life line
+    Vec2 lifeT = rot(-w * 0.15f, -palmH * 0.35f);
+    Vec2 lifeB = rot(-w * 0.25f, palmH * 0.3f);
+    ShapeDrawer::line(static_cast<int>(lifeT.x), static_cast<int>(lifeT.y),
+                      static_cast<int>(lifeB.x), static_cast<int>(lifeB.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 20));
+
+    // ---- FINGERS ----
+    float fingerLen = h * 0.5f;
+    ColorRGBA fingerColor = skinVariation(litColor, 0.2f, 0.5f);
+
+    // 4 fingers
+    for (int i = 0; i < 4; ++i) {
+        float fx = (-1.5f + i) * w * 0.2f;
+        float fLen = fingerLen * (i == 1 ? 1.05f : i == 2 ? 1.0f : i == 0 ? 0.92f : 0.85f);
+        float fWidth = w * 0.16f;
+
+        Vec2 base(fx, palmH * 0.3f);
+        Vec2 knuckle1(fx, palmH * 0.3f + fLen * 0.35f);
+        Vec2 knuckle2(fx, palmH * 0.3f + fLen * 0.65f);
+        Vec2 tip(fx + (i == 0 ? -0.3f : 0.0f), palmH * 0.3f + fLen);
+
+        base = Vec2(base.x * cosA - base.y * sinA + pos.x, base.x * sinA + base.y * cosA + pos.y);
+        knuckle1 = Vec2(knuckle1.x * cosA - knuckle1.y * sinA + pos.x, knuckle1.x * sinA + knuckle1.y * cosA + pos.y);
+        knuckle2 = Vec2(knuckle2.x * cosA - knuckle2.y * sinA + pos.x, knuckle2.x * sinA + knuckle2.y * cosA + pos.y);
+        tip = Vec2(tip.x * cosA - tip.y * sinA + pos.x, tip.x * sinA + tip.y * cosA + pos.y);
+
+        int fw = std::max(1, static_cast<int>(fWidth));
+
+        // Finger segments
+        ShapeDrawer::thickLine(static_cast<int>(base.x), static_cast<int>(base.y),
+                                static_cast<int>(knuckle1.x), static_cast<int>(knuckle1.y),
+                                fw, fingerColor);
+        ShapeDrawer::thickLine(static_cast<int>(knuckle1.x), static_cast<int>(knuckle1.y),
+                                static_cast<int>(knuckle2.x), static_cast<int>(knuckle2.y),
+                                fw, fingerColor);
+        ShapeDrawer::thickLine(static_cast<int>(knuckle2.x), static_cast<int>(knuckle2.y),
+                                static_cast<int>(tip.x), static_cast<int>(tip.y),
+                                std::max(1, fw - 1), fingerColor);
+
+        // Knuckle wrinkles
+        ShapeDrawer::filledCircle(static_cast<int>(knuckle1.x), static_cast<int>(knuckle1.y),
+                                   static_cast<int>(fWidth * 0.35f),
+                                   ColorRGBA(skinColor.r - 8, skinColor.g - 6, skinColor.b - 4, 40));
+        ShapeDrawer::filledCircle(static_cast<int>(knuckle2.x), static_cast<int>(knuckle2.y),
+                                   static_cast<int>(fWidth * 0.3f),
+                                   ColorRGBA(skinColor.r - 6, skinColor.g - 5, skinColor.b - 3, 35));
+        // MCP knuckle (base)
+        ShapeDrawer::filledCircle(static_cast<int>(base.x), static_cast<int>(base.y),
+                                   static_cast<int>(fWidth * 0.4f),
+                                   ColorRGBA(skinColor.r - 10, skinColor.g - 8, skinColor.b - 5, 35));
+
+        // Fingernail
+        Vec2 nailCenter(fx + (i == 0 ? -0.3f : 0.0f), palmH * 0.3f + fLen - 0.5f);
+        nailCenter = Vec2(nailCenter.x * cosA - nailCenter.y * sinA + pos.x,
+                           nailCenter.x * sinA + nailCenter.y * cosA + pos.y);
+        ShapeDrawer::filledEllipse(static_cast<int>(nailCenter.x), static_cast<int>(nailCenter.y),
+                                    std::max(1, static_cast<int>(fWidth * 0.35f)),
+                                    std::max(1, static_cast<int>(fWidth * 0.25f)),
+                                    ColorRGBA(240, 228, 218, 180));
+        // Nail shine
+        ShapeDrawer::filledCircle(static_cast<int>(nailCenter.x), static_cast<int>(nailCenter.y) - 1,
+                                   std::max(0, static_cast<int>(fWidth * 0.15f)),
+                                   ColorRGBA(255, 250, 245, 60));
+    }
+
+    // ---- THUMB ----
+    float thumbW = w * 0.2f;
+    float thumbLen = h * 0.35f;
+    Vec2 thumbBase(-w * 0.42f, -palmH * 0.1f);
+    Vec2 thumbKnuckle(-w * 0.52f, palmH * 0.05f);
+    Vec2 thumbTip(-w * 0.55f, palmH * 0.05f + thumbLen * 0.6f);
+
+    thumbBase = Vec2(thumbBase.x * cosA - thumbBase.y * sinA + pos.x,
+                      thumbBase.x * sinA + thumbBase.y * cosA + pos.y);
+    thumbKnuckle = Vec2(thumbKnuckle.x * cosA - thumbKnuckle.y * sinA + pos.x,
+                         thumbKnuckle.x * sinA + thumbKnuckle.y * cosA + pos.y);
+    thumbTip = Vec2(thumbTip.x * cosA - thumbTip.y * sinA + pos.x,
+                     thumbTip.x * sinA + thumbTip.y * cosA + pos.y);
+
+    int tw = std::max(1, static_cast<int>(thumbW));
+    ShapeDrawer::thickLine(static_cast<int>(thumbBase.x), static_cast<int>(thumbBase.y),
+                            static_cast<int>(thumbKnuckle.x), static_cast<int>(thumbKnuckle.y),
+                            tw, fingerColor);
+    ShapeDrawer::thickLine(static_cast<int>(thumbKnuckle.x), static_cast<int>(thumbKnuckle.y),
+                            static_cast<int>(thumbTip.x), static_cast<int>(thumbTip.y),
+                            tw, fingerColor);
+    // Thumb knuckle
+    ShapeDrawer::filledCircle(static_cast<int>(thumbKnuckle.x), static_cast<int>(thumbKnuckle.y),
+                               static_cast<int>(thumbW * 0.35f),
+                               ColorRGBA(skinColor.r - 8, skinColor.g - 6, skinColor.b - 4, 40));
+    // Thumb nail
+    ShapeDrawer::filledEllipse(static_cast<int>(thumbTip.x), static_cast<int>(thumbTip.y),
+                                std::max(1, static_cast<int>(thumbW * 0.4f)),
+                                std::max(1, static_cast<int>(thumbW * 0.3f)),
+                                ColorRGBA(240, 228, 218, 180));
+
+    // Wrist crease
+    Vec2 wcL = rot(-w * 0.35f, -palmH * 0.5f - 1);
+    Vec2 wcR = rot(w * 0.35f, -palmH * 0.5f - 1);
+    ShapeDrawer::line(static_cast<int>(wcL.x), static_cast<int>(wcL.y),
+                      static_cast<int>(wcR.x), static_cast<int>(wcR.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 25));
+
+    renderWounds(renderer, part);
+}
+
+// ============================================================================
+// UPPER LEG (thigh) - Detailed muscles
+// ============================================================================
+void HumanRenderer::renderUpperLeg(SDL_Renderer* renderer, const BodyPart& part) {
+    ColorRGBA skinColor = getSkinColor(part);
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float swell = 1.0f + part.getSwelling() * 0.2f;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+    float hh = h / 2.0f;
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    // 14-point organic thigh with quad bulk
+    float topW = w * 1.3f * swell;
+    float quadW = w * 1.28f * swell;
+    float midW = w * 1.15f * swell;
+    float kneeW = w * 0.88f * swell;
+    h *= swell;
+    hh = h / 2.0f;
+
+    const int N = 14;
+    float xo[N] = {
+        -topW/2, -topW*0.2f, topW*0.2f, topW/2,      // top
+        quadW/2, midW/2,                                // right: quad peak, mid
+        kneeW/2, kneeW*0.3f,                           // knee right, knee center-right
+        -kneeW*0.3f, -kneeW/2,                         // knee center-left, knee left
+        -midW/2, -quadW/2,                              // left: mid, quad
+        -topW/2*0.98f, -topW/2                          // inner thigh
+    };
+    float yo[N] = {
+        -hh, -hh, -hh, -hh,                            // top
+        -hh*0.35f, hh*0.15f,                           // right
+        hh, hh,                                         // bottom right
+        hh, hh,                                         // bottom left
+        hh*0.15f, -hh*0.35f,                           // left
+        -hh*0.7f, -hh                                   // inner thigh
+    };
+
+    ColorRGBA litColor = applyLighting(skinColor, -sinA, -cosA);
+    drawOrganicShape(pos, angle, xo, yo, N, litColor);
+
+    // Quadricep muscle groups
+    // Rectus femoris (center)
+    Vec2 rfTop = rot(0, -hh * 0.5f);
+    Vec2 rfBot = rot(0, hh * 0.4f);
+    ShapeDrawer::line(static_cast<int>(rfTop.x), static_cast<int>(rfTop.y),
+                      static_cast<int>(rfBot.x), static_cast<int>(rfBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+
+    // Vastus lateralis (outer quad)
+    Vec2 vlTop = rot(w * 0.2f * swell, -hh * 0.45f);
+    Vec2 vlMid = rot(w * 0.25f * swell, hh * 0.0f);
+    Vec2 vlBot = rot(w * 0.15f * swell, hh * 0.5f);
+    ShapeDrawer::line(static_cast<int>(vlTop.x), static_cast<int>(vlTop.y),
+                      static_cast<int>(vlMid.x), static_cast<int>(vlMid.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 15));
+    ShapeDrawer::line(static_cast<int>(vlMid.x), static_cast<int>(vlMid.y),
+                      static_cast<int>(vlBot.x), static_cast<int>(vlBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 12));
+
+    // Vastus medialis (inner quad - teardrop shape)
+    Vec2 vmTop = rot(-w * 0.15f * swell, hh * 0.1f);
+    Vec2 vmBot = rot(-w * 0.12f * swell, hh * 0.6f);
+    ShapeDrawer::line(static_cast<int>(vmTop.x), static_cast<int>(vmTop.y),
+                      static_cast<int>(vmBot.x), static_cast<int>(vmBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 14));
+
+    // Inner thigh shadow (adductor)
+    Vec2 itTop = rot(-w * 0.3f * swell, -hh * 0.4f);
+    Vec2 itMid = rot(-w * 0.25f * swell, hh * 0.0f);
+    Vec2 itBot = rot(-w * 0.2f * swell, hh * 0.4f);
+    ShapeDrawer::line(static_cast<int>(itTop.x), static_cast<int>(itTop.y),
+                      static_cast<int>(itMid.x), static_cast<int>(itMid.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 22));
+    ShapeDrawer::line(static_cast<int>(itMid.x), static_cast<int>(itMid.y),
+                      static_cast<int>(itBot.x), static_cast<int>(itBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+
+    // IT band (outer leg)
+    Vec2 itbTop = rot(w * 0.35f * swell, -hh * 0.3f);
+    Vec2 itbBot = rot(w * 0.25f * swell, hh * 0.5f);
+    ShapeDrawer::line(static_cast<int>(itbTop.x), static_cast<int>(itbTop.y),
+                      static_cast<int>(itbBot.x), static_cast<int>(itbBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 12));
+
+    // Quad highlight
+    Vec2 qHL = rot(w * 0.05f * swell, -hh * 0.2f);
+    ShapeDrawer::filledEllipse(static_cast<int>(qHL.x), static_cast<int>(qHL.y),
+                                static_cast<int>(w * 0.15f * swell), static_cast<int>(hh * 0.15f),
+                                ColorRGBA(255, 248, 240, 12));
+
+    // Kneecap
+    Vec2 kneecap = rot(0.5f, hh * 0.88f);
+    ShapeDrawer::filledCircle(static_cast<int>(kneecap.x), static_cast<int>(kneecap.y),
+                               static_cast<int>(kneeW * 0.3f),
+                               ColorRGBA(skinColor.r + 3, skinColor.g + 3, skinColor.b + 2, 40));
+    // Kneecap highlight
+    ShapeDrawer::filledCircle(static_cast<int>(kneecap.x) - 1, static_cast<int>(kneecap.y) - 1,
+                               static_cast<int>(kneeW * 0.12f),
+                               ColorRGBA(255, 248, 240, 18));
+    // Patellar tendon
+    Vec2 ptTop = rot(0, hh * 0.75f);
+    Vec2 ptBot = rot(0, hh * 0.98f);
+    ShapeDrawer::line(static_cast<int>(ptTop.x), static_cast<int>(ptTop.y),
+                      static_cast<int>(ptBot.x), static_cast<int>(ptBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+
+    // Leg hair
+    for (int i = 0; i < 8; ++i) {
+        float lhx = randomFloat(-w*0.3f, w*0.3f) * swell;
+        float lhy = randomFloat(-hh*0.6f, hh*0.5f);
+        Vec2 hBase = rot(lhx, lhy);
+        Vec2 hTip = rot(lhx + randomFloat(-0.5f, 0.5f), lhy + randomFloat(1, 3));
+        ShapeDrawer::line(static_cast<int>(hBase.x), static_cast<int>(hBase.y),
+                          static_cast<int>(hTip.x), static_cast<int>(hTip.y),
+                          ColorRGBA(Colors::Hair.r, Colors::Hair.g, Colors::Hair.b, 16));
+    }
+
+    // Outline
+    ColorRGBA outline = skinColor;
+    outline.r = static_cast<uint8_t>(std::max(0, outline.r - 25));
+    outline.g = static_cast<uint8_t>(std::max(0, outline.g - 25));
+    outline.b = static_cast<uint8_t>(std::max(0, outline.b - 25));
+    outline.a = 40;
+    Sint16 ovx[N], ovy[N];
+    for (int i = 0; i < N; ++i) {
+        float rx = xo[i] * cosA - yo[i] * sinA;
+        float ry = xo[i] * sinA + yo[i] * cosA;
+        ovx[i] = static_cast<Sint16>(pos.x + rx);
+        ovy[i] = static_cast<Sint16>(pos.y + ry);
+    }
+    ShapeDrawer::polygon(ovx, ovy, N, outline);
+
+    renderWounds(renderer, part);
+}
+
+// ============================================================================
+// LOWER LEG (shin/calf) - Detailed
+// ============================================================================
+void HumanRenderer::renderLowerLeg(SDL_Renderer* renderer, const BodyPart& part) {
+    ColorRGBA skinColor = getSkinColor(part);
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float swell = 1.0f + part.getSwelling() * 0.15f;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+    float hh = h / 2.0f;
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    // 12-point organic calf shape
+    float topW = w * 0.92f * swell;
+    float calfW = w * 1.25f * swell;  // Calf peak
+    float midW = w * 1.05f * swell;
+    float ankleW = w * 0.7f * swell;
+
+    const int N = 12;
+    float xo[N] = {
+        -topW/2, 0, topW/2,                    // top
+        calfW/2, midW/2, ankleW/2,             // right: calf peak, mid, ankle
+        ankleW*0.25f, -ankleW*0.25f,           // bottom
+        -ankleW/2, -midW/2, -calfW/2,         // left
+        -topW/2                                 // back to top
+    };
+    float yo[N] = {
+        -hh, -hh, -hh,
+        -hh*0.3f, hh*0.15f, hh,
+        hh, hh,
+        hh, hh*0.15f, -hh*0.3f,
+        -hh
+    };
+
+    ColorRGBA litColor = applyLighting(skinColor, -sinA, -cosA);
+    drawOrganicShape(pos, angle, xo, yo, N, litColor);
+
+    // Shin bone (tibia) highlight
+    Vec2 shinTop = rot(w * 0.05f * swell, -hh * 0.6f);
+    Vec2 shinMid = rot(w * 0.03f * swell, hh * 0.1f);
+    Vec2 shinBot = rot(0, hh * 0.7f);
+    ShapeDrawer::line(static_cast<int>(shinTop.x), static_cast<int>(shinTop.y),
+                      static_cast<int>(shinMid.x), static_cast<int>(shinMid.y),
+                      ColorRGBA(Colors::SkinHighlight.r, Colors::SkinHighlight.g, Colors::SkinHighlight.b, 30));
+    ShapeDrawer::line(static_cast<int>(shinMid.x), static_cast<int>(shinMid.y),
+                      static_cast<int>(shinBot.x), static_cast<int>(shinBot.y),
+                      ColorRGBA(Colors::SkinHighlight.r, Colors::SkinHighlight.g, Colors::SkinHighlight.b, 25));
+
+    // Gastrocnemius (calf muscle) medial head
+    Vec2 gcmTop = rot(w * 0.15f * swell, -hh * 0.5f);
+    Vec2 gcmPeak = rot(w * 0.22f * swell, -hh * 0.15f);
+    Vec2 gcmBot = rot(w * 0.08f * swell, hh * 0.25f);
+    ShapeDrawer::line(static_cast<int>(gcmTop.x), static_cast<int>(gcmTop.y),
+                      static_cast<int>(gcmPeak.x), static_cast<int>(gcmPeak.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 20));
+    ShapeDrawer::line(static_cast<int>(gcmPeak.x), static_cast<int>(gcmPeak.y),
+                      static_cast<int>(gcmBot.x), static_cast<int>(gcmBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 16));
+
+    // Lateral head
+    Vec2 gclTop = rot(-w * 0.12f * swell, -hh * 0.45f);
+    Vec2 gclPeak = rot(-w * 0.2f * swell, -hh * 0.12f);
+    Vec2 gclBot = rot(-w * 0.1f * swell, hh * 0.2f);
+    ShapeDrawer::line(static_cast<int>(gclTop.x), static_cast<int>(gclTop.y),
+                      static_cast<int>(gclPeak.x), static_cast<int>(gclPeak.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 18));
+    ShapeDrawer::line(static_cast<int>(gclPeak.x), static_cast<int>(gclPeak.y),
+                      static_cast<int>(gclBot.x), static_cast<int>(gclBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 14));
+
+    // Achilles tendon
+    Vec2 achTop = rot(0, hh * 0.35f);
+    Vec2 achBot = rot(0, hh * 0.95f);
+    ShapeDrawer::thickLine(static_cast<int>(achTop.x), static_cast<int>(achTop.y),
+                            static_cast<int>(achBot.x), static_cast<int>(achBot.y),
+                            1, ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 22));
+
+    // Soleus (deep calf) visible between gastrocnemius heads
+    Vec2 solTop = rot(0, -hh * 0.1f);
+    Vec2 solBot = rot(0, hh * 0.35f);
+    ShapeDrawer::line(static_cast<int>(solTop.x), static_cast<int>(solTop.y),
+                      static_cast<int>(solBot.x), static_cast<int>(solBot.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 12));
+
+    // Ankle bones (malleoli)
+    for (int side = -1; side <= 1; side += 2) {
+        Vec2 malleolus = rot(side * ankleW * 0.55f, hh * 0.88f);
+        ShapeDrawer::filledCircle(static_cast<int>(malleolus.x), static_cast<int>(malleolus.y),
+                                   static_cast<int>(ankleW * 0.18f),
+                                   ColorRGBA(skinColor.r + 5, skinColor.g + 3, skinColor.b + 2, 40));
+    }
+
+    // Leg hair
+    for (int i = 0; i < 10; ++i) {
+        float lhx = randomFloat(-w*0.25f, w*0.25f) * swell;
+        float lhy = randomFloat(-hh*0.6f, hh*0.5f);
+        Vec2 hBase = rot(lhx, lhy);
+        Vec2 hTip = rot(lhx + randomFloat(-0.5f, 0.5f), lhy + randomFloat(1, 3));
+        ShapeDrawer::line(static_cast<int>(hBase.x), static_cast<int>(hBase.y),
+                          static_cast<int>(hTip.x), static_cast<int>(hTip.y),
+                          ColorRGBA(Colors::Hair.r, Colors::Hair.g, Colors::Hair.b, 16));
+    }
+
+    // Calf highlight
+    Vec2 calfHL = rot(w * 0.08f * swell, -hh * 0.2f);
+    ShapeDrawer::filledEllipse(static_cast<int>(calfHL.x), static_cast<int>(calfHL.y),
+                                static_cast<int>(w * 0.12f * swell), static_cast<int>(hh * 0.1f),
+                                ColorRGBA(255, 248, 240, 10));
+
+    // Outline
+    ColorRGBA outline = skinColor;
+    outline.r = static_cast<uint8_t>(std::max(0, outline.r - 25));
+    outline.g = static_cast<uint8_t>(std::max(0, outline.g - 25));
+    outline.b = static_cast<uint8_t>(std::max(0, outline.b - 25));
+    outline.a = 40;
+    Sint16 ovx[N], ovy[N];
+    for (int i = 0; i < N; ++i) {
+        float rx = xo[i] * cosA - yo[i] * sinA;
+        float ry = xo[i] * sinA + yo[i] * cosA;
+        ovx[i] = static_cast<Sint16>(pos.x + rx);
+        ovy[i] = static_cast<Sint16>(pos.y + ry);
+    }
+    ShapeDrawer::polygon(ovx, ovy, N, outline);
+
+    renderWounds(renderer, part);
+}
+
+// ============================================================================
+// FOOT - Detailed with toes
+// ============================================================================
+void HumanRenderer::renderFoot(SDL_Renderer* renderer, const BodyPart& part) {
+    ColorRGBA skinColor = getSkinColor(part);
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    float w = part.getWidth() * PIXELS_PER_METER;
+    float h = part.getHeight() * PIXELS_PER_METER;
+    float cosA = std::cos(angle);
+    float sinA = std::sin(angle);
+
+    auto rot = [&](float lx, float ly) -> Vec2 {
+        return Vec2(pos.x + lx * cosA - ly * sinA, pos.y + lx * sinA + ly * cosA);
+    };
+
+    ColorRGBA litColor = applyLighting(skinColor, 0, -1);
+
+    // Foot shape - 10 point organic
+    const int N = 10;
+    float xo[N] = {-w*0.4f, -w*0.15f, w*0.15f, w*0.4f, w*0.5f,
+                    w*0.48f, w*0.35f, -w*0.1f, -w*0.35f, -w*0.45f};
+    float yo[N] = {-h*0.4f, -h*0.5f, -h*0.5f, -h*0.4f, -h*0.1f,
+                    h*0.3f, h*0.45f, h*0.45f, h*0.3f, -h*0.1f};
+    drawOrganicShape(pos, angle, xo, yo, N, litColor);
+
+    // Arch shadow (inner foot)
+    Vec2 archS = rot(-w * 0.15f, h * 0.25f);
+    Vec2 archE = rot(w * 0.1f, h * 0.3f);
+    ShapeDrawer::line(static_cast<int>(archS.x), static_cast<int>(archS.y),
+                      static_cast<int>(archE.x), static_cast<int>(archE.y),
+                      ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 30));
+
+    // Ankle tendon ridges
+    for (int i = 0; i < 3; ++i) {
+        float tx = (-1 + i) * w * 0.12f;
+        Vec2 tTop = rot(tx, -h * 0.45f);
+        Vec2 tBot = rot(tx, -h * 0.2f);
+        ShapeDrawer::line(static_cast<int>(tTop.x), static_cast<int>(tTop.y),
+                          static_cast<int>(tBot.x), static_cast<int>(tBot.y),
+                          ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 16));
+    }
+
+    // ---- TOES (5 individual toes) ----
+    float toeStartX = w * 0.25f;
+    for (int i = 0; i < 5; ++i) {
+        float tx = toeStartX + i * w * 0.1f;
+        float toeSize = (i == 0) ? 2.2f : (i == 4) ? 1.0f : 1.5f - i * 0.1f;
+        Vec2 toePos = rot(tx, -h * 0.05f + std::abs(i - 1) * 0.3f);
+        int txi = static_cast<int>(toePos.x);
+        int tyi = static_cast<int>(toePos.y);
+        // Toe body
+        ShapeDrawer::filledCircle(txi, tyi, static_cast<int>(toeSize),
+                                   skinVariation(litColor, 0.3f, 0.5f));
+        // Toenail
+        Vec2 nailPos = rot(tx + 0.5f, -h * 0.05f + std::abs(i - 1) * 0.3f - 0.3f);
+        ShapeDrawer::filledEllipse(static_cast<int>(nailPos.x), static_cast<int>(nailPos.y),
+                                    std::max(1, static_cast<int>(toeSize * 0.6f)),
+                                    std::max(1, static_cast<int>(toeSize * 0.4f)),
+                                    ColorRGBA(240, 228, 218, 160));
+        // Toe separation line
+        if (i > 0) {
+            Vec2 sep1 = rot(tx - w * 0.05f, h * 0.1f);
+            Vec2 sep2 = rot(tx - w * 0.05f, -h * 0.05f);
+            ShapeDrawer::line(static_cast<int>(sep1.x), static_cast<int>(sep1.y),
+                              static_cast<int>(sep2.x), static_cast<int>(sep2.y),
+                              ColorRGBA(Colors::SkinShadow.r, Colors::SkinShadow.g, Colors::SkinShadow.b, 22));
+        }
+    }
+
+    // Ball of foot
+    Vec2 ball = rot(w * 0.3f, h * 0.15f);
+    ShapeDrawer::filledCircle(static_cast<int>(ball.x), static_cast<int>(ball.y),
+                               static_cast<int>(w * 0.15f),
+                               ColorRGBA(skinColor.r + 3, skinColor.g + 1, skinColor.b, 20));
+
+    // Heel
+    Vec2 heel = rot(-w * 0.3f, h * 0.15f);
+    ShapeDrawer::filledCircle(static_cast<int>(heel.x), static_cast<int>(heel.y),
+                               static_cast<int>(w * 0.12f),
+                               ColorRGBA(skinColor.r + 2, skinColor.g + 1, skinColor.b, 15));
+
+    renderWounds(renderer, part);
+}
+
+// ============================================================================
+// MUSCLE DETAIL
+// ============================================================================
+void HumanRenderer::renderMuscleDetail(SDL_Renderer* renderer, const Vec2& center,
+                                         float width, float height, float angle, bool isTorso) {
+    // This is now integrated directly into each body part renderer
+    // Kept as stub for compatibility
+}
+
+// ============================================================================
+// WOUNDS
+// ============================================================================
+void HumanRenderer::renderWounds(SDL_Renderer* renderer, const BodyPart& part) {
+    Vec2 pos = part.getPosition();
+    float angle = part.getAngle();
+    for (const auto& wound : part.getWoundMarks()) {
+        WoundRenderer::renderWound(renderer, wound, pos, angle);
+    }
+    if (part.isFractured()) {
+        float w = part.getWidth() * PIXELS_PER_METER;
+        float cosA = std::cos(angle);
+        float sinA = std::sin(angle);
+        Vec2 fracturePoint(pos.x, pos.y);
+        float boneAngle = angle + 0.5f;
+        Vec2 boneDir(std::cos(boneAngle), std::sin(boneAngle));
+        int bx = static_cast<int>(fracturePoint.x);
+        int by = static_cast<int>(fracturePoint.y);
+        // Bone fragment
+        ShapeDrawer::thickLine(bx, by,
+            bx + static_cast<int>(boneDir.x * w * 0.4f),
+            by + static_cast<int>(boneDir.y * w * 0.4f),
+            2, Colors::Bone);
+        // Bone marrow/blood at fracture
+        ShapeDrawer::filledCircle(bx, by, static_cast<int>(w * 0.3f),
+                                   ColorRGBA(Colors::Blood.r, Colors::Blood.g, Colors::Blood.b, 150));
+        // Fracture swelling ring
+        ShapeDrawer::circle(bx, by, static_cast<int>(w * 0.5f),
+                           ColorRGBA(150, 30, 30, 60));
+        // Second bone shard
+        float boneAngle2 = angle - 0.3f;
+        Vec2 boneDir2(std::cos(boneAngle2), std::sin(boneAngle2));
+        ShapeDrawer::thickLine(bx, by,
+            bx + static_cast<int>(boneDir2.x * w * 0.25f),
+            by + static_cast<int>(boneDir2.y * w * 0.25f),
+            1, Colors::Bone);
+    }
+}
+
+// ============================================================================
+// CONNECTORS between body parts
+// ============================================================================
+void HumanRenderer::renderConnectors(SDL_Renderer* renderer, const Ragdoll& ragdoll) {
+    auto* head = ragdoll.getBodyPart(BodyPartType::Head);
+    auto* neck = ragdoll.getBodyPart(BodyPartType::Neck);
+    auto* upperTorso = ragdoll.getBodyPart(BodyPartType::UpperTorso);
+    auto* lowerTorso = ragdoll.getBodyPart(BodyPartType::LowerTorso);
+    auto* upperArmL = ragdoll.getBodyPart(BodyPartType::UpperArmLeft);
+    auto* lowerArmL = ragdoll.getBodyPart(BodyPartType::LowerArmLeft);
+    auto* handL = ragdoll.getBodyPart(BodyPartType::HandLeft);
+    auto* upperLegL = ragdoll.getBodyPart(BodyPartType::UpperLegLeft);
+    auto* lowerLegL = ragdoll.getBodyPart(BodyPartType::LowerLegLeft);
+    auto* footL = ragdoll.getBodyPart(BodyPartType::FootLeft);
+    auto* upperArmR = ragdoll.getBodyPart(BodyPartType::UpperArmRight);
+    auto* lowerArmR = ragdoll.getBodyPart(BodyPartType::LowerArmRight);
+    auto* handR = ragdoll.getBodyPart(BodyPartType::HandRight);
+    auto* upperLegR = ragdoll.getBodyPart(BodyPartType::UpperLegRight);
+    auto* lowerLegR = ragdoll.getBodyPart(BodyPartType::LowerLegRight);
+    auto* footR = ragdoll.getBodyPart(BodyPartType::FootRight);
+
+    // Spine
+    if (head && neck)
+        renderJointConnector(renderer, *neck, *head,
+            NECK_WIDTH * PIXELS_PER_METER * 1.1f, HEAD_RADIUS * PIXELS_PER_METER * 0.7f, true);
+    if (neck && upperTorso)
+        renderJointConnector(renderer, *upperTorso, *neck,
+            UPPER_TORSO_WIDTH * PIXELS_PER_METER * 0.4f, NECK_WIDTH * PIXELS_PER_METER * 1.1f, false);
+    if (upperTorso && lowerTorso)
+        renderJointConnector(renderer, *upperTorso, *lowerTorso,
+            UPPER_TORSO_WIDTH * PIXELS_PER_METER * 0.85f, LOWER_TORSO_WIDTH * PIXELS_PER_METER * 0.95f, false);
+
+    // Shoulders
+    if (upperTorso && upperArmL)
+        renderShoulderConnector(renderer, *upperTorso, *upperArmL, true);
+    if (upperTorso && upperArmR)
+        renderShoulderConnector(renderer, *upperTorso, *upperArmR, false);
+
+    // Elbows
+    if (upperArmL && lowerArmL)
+        renderJointConnector(renderer, *upperArmL, *lowerArmL,
+            UPPER_ARM_WIDTH * PIXELS_PER_METER * 0.9f, LOWER_ARM_WIDTH * PIXELS_PER_METER * 1.05f, true);
+    if (upperArmR && lowerArmR)
+        renderJointConnector(renderer, *upperArmR, *lowerArmR,
+            UPPER_ARM_WIDTH * PIXELS_PER_METER * 0.9f, LOWER_ARM_WIDTH * PIXELS_PER_METER * 1.05f, true);
+
+    // Wrists
+    if (lowerArmL && handL)
+        renderJointConnector(renderer, *lowerArmL, *handL,
+            LOWER_ARM_WIDTH * PIXELS_PER_METER * 0.8f, HAND_WIDTH * PIXELS_PER_METER, false);
+    if (lowerArmR && handR)
+        renderJointConnector(renderer, *lowerArmR, *handR,
+            LOWER_ARM_WIDTH * PIXELS_PER_METER * 0.8f, HAND_WIDTH * PIXELS_PER_METER, false);
+
+    // Hips
+    if (lowerTorso && upperLegL)
+        renderJointConnector(renderer, *lowerTorso, *upperLegL,
+            LOWER_TORSO_WIDTH * PIXELS_PER_METER * 0.45f, UPPER_LEG_WIDTH * PIXELS_PER_METER * 1.2f, true);
+    if (lowerTorso && upperLegR)
+        renderJointConnector(renderer, *lowerTorso, *upperLegR,
+            LOWER_TORSO_WIDTH * PIXELS_PER_METER * 0.45f, UPPER_LEG_WIDTH * PIXELS_PER_METER * 1.2f, true);
+
+    // Knees
+    if (upperLegL && lowerLegL)
+        renderJointConnector(renderer, *upperLegL, *lowerLegL,
+            UPPER_LEG_WIDTH * PIXELS_PER_METER * 0.85f, LOWER_LEG_WIDTH * PIXELS_PER_METER * 0.9f, true);
+    if (upperLegR && lowerLegR)
+        renderJointConnector(renderer, *upperLegR, *lowerLegR,
+            UPPER_LEG_WIDTH * PIXELS_PER_METER * 0.85f, LOWER_LEG_WIDTH * PIXELS_PER_METER * 0.9f, true);
+
+    // Ankles
+    if (lowerLegL && footL)
+        renderJointConnector(renderer, *lowerLegL, *footL,
+            LOWER_LEG_WIDTH * PIXELS_PER_METER * 0.7f, FOOT_WIDTH * PIXELS_PER_METER * 0.5f, false);
+    if (lowerLegR && footR)
+        renderJointConnector(renderer, *lowerLegR, *footR,
+            LOWER_LEG_WIDTH * PIXELS_PER_METER * 0.7f, FOOT_WIDTH * PIXELS_PER_METER * 0.5f, false);
+}
+
+void HumanRenderer::renderJointConnector(SDL_Renderer* renderer,
+                                           const BodyPart& partA, const BodyPart& partB,
+                                           float widthA, float widthB, bool isCircleJoint) {
+    Vec2 posA = partA.getPosition();
+    Vec2 posB = partB.getPosition();
+    float angleA = partA.getAngle();
+    float angleB = partB.getAngle();
+    float cosAa = std::cos(angleA), sinAa = std::sin(angleA);
+    float cosAb = std::cos(angleB), sinAb = std::sin(angleB);
+
+    float hA = partA.getHeight() * PIXELS_PER_METER / 2.0f;
+    float hB = partB.getHeight() * PIXELS_PER_METER / 2.0f;
+    if (partA.isCircle()) hA = partA.getWidth() * PIXELS_PER_METER / 2.0f;
+    if (partB.isCircle()) hB = partB.getWidth() * PIXELS_PER_METER / 2.0f;
+
+    float aEdgeX = posA.x - hA * sinAa;
+    float aEdgeY = posA.y + hA * cosAa;
+    float bEdgeX = posB.x + hB * sinAb;
+    float bEdgeY = posB.y - hB * cosAb;
+
+    float midX = (aEdgeX + bEdgeX) / 2.0f;
+    float midY = (aEdgeY + bEdgeY) / 2.0f;
+    float junctionW = (widthA + widthB) / 2.0f;
+
+    float avgBruise = (partA.getBruiseLevel() + partB.getBruiseLevel()) / 2.0f;
+    ColorRGBA skinColor = Colors::Skin;
+    if (avgBruise > 0.0f) {
+        skinColor = ColorRGBA::lerp(skinColor, Colors::Bruise, avgBruise * 0.6f);
+    }
+
+    float avgAngle = (angleA + angleB) / 2.0f;
+    float cosAvg = std::cos(avgAngle);
+    float sinAvg = std::sin(avgAngle);
+
+    if (isCircleJoint) {
+        int radius = static_cast<int>(junctionW * 0.55f);
+        ColorRGBA litColor = applyLighting(skinColor, -sinAvg, -cosAvg);
+        ShapeDrawer::filledCircle(static_cast<int>(midX), static_cast<int>(midY), radius, litColor);
+        ShapeDrawer::filledCircle(static_cast<int>(midX), static_cast<int>(midY),
+                                   static_cast<int>(radius * 0.7f),
+                                   applyAmbientOcclusion(litColor, 0.1f));
+    }
+
+    float hwA = widthA / 2.0f;
+    float hwB = widthB / 2.0f;
+    float aL_x = aEdgeX + hwA * cosAa, aL_y = aEdgeY + hwA * sinAa;
+    float aR_x = aEdgeX - hwA * cosAa, aR_y = aEdgeY - hwA * sinAa;
+    float bL_x = bEdgeX + hwB * cosAb, bL_y = bEdgeY + hwB * sinAb;
+    float bR_x = bEdgeX - hwB * cosAb, bR_y = bEdgeY - hwB * sinAb;
+
+    Sint16 vx[4] = {(Sint16)aL_x, (Sint16)aR_x, (Sint16)bR_x, (Sint16)bL_x};
+    Sint16 vy[4] = {(Sint16)aL_y, (Sint16)aR_y, (Sint16)bR_y, (Sint16)bL_y};
+
+    ColorRGBA connColor = applyLighting(skinColor, -sinAvg * 0.5f, -cosAvg * 0.5f);
+    connColor = applyAmbientOcclusion(connColor, 0.08f);
+    ShapeDrawer::filledPolygon(vx, vy, 4, connColor);
+}
+
+void HumanRenderer::renderShoulderConnector(SDL_Renderer* renderer,
+                                              const BodyPart& torso, const BodyPart& arm,
+                                              bool isLeft) {
+    Vec2 tPos = torso.getPosition();
+    Vec2 aPos = arm.getPosition();
+    float tAngle = torso.getAngle();
+    float aAngle = arm.getAngle();
+    float tCos = std::cos(tAngle), tSin = std::sin(tAngle);
+    float aCos = std::cos(aAngle), aSin = std::sin(aAngle);
+
+    float tW = torso.getWidth() * PIXELS_PER_METER / 2.0f;
+    float tH = torso.getHeight() * PIXELS_PER_METER / 2.0f;
+    float aW = arm.getWidth() * PIXELS_PER_METER * 1.15f / 2.0f;
+    float aH = arm.getHeight() * PIXELS_PER_METER / 2.0f;
+
+    float side = isLeft ? -1.0f : 1.0f;
+
+    float tsX = tPos.x + (side * tW) * tCos - (-tH * 0.7f) * tSin;
+    float tsY = tPos.y + (side * tW) * tSin + (-tH * 0.7f) * tCos;
+    float ts2X = tPos.x + (side * tW * 0.9f) * tCos - (-tH * 0.3f) * tSin;
+    float ts2Y = tPos.y + (side * tW * 0.9f) * tSin + (-tH * 0.3f) * tCos;
+    float atX = aPos.x + aH * aSin;
+    float atY = aPos.y - aH * aCos;
+    float atLX = atX + aW * aCos;
+    float atLY = atY + aW * aSin;
+    float atRX = atX - aW * aCos;
+    float atRY = atY - aW * aSin;
+
+    Sint16 vx[4] = {(Sint16)tsX, (Sint16)ts2X, (Sint16)atRX, (Sint16)atLX};
+    Sint16 vy[4] = {(Sint16)tsY, (Sint16)ts2Y, (Sint16)atRY, (Sint16)atLY};
+
+    ColorRGBA skinColor = getSkinColor(torso);
+    ColorRGBA litColor = applyLighting(skinColor, -tSin * 0.5f, -0.5f);
+    litColor = applyAmbientOcclusion(litColor, 0.05f);
+    ShapeDrawer::filledPolygon(vx, vy, 4, litColor);
+
+    // Rounded deltoid
+    float midX = (tsX + atX) / 2.0f;
+    float midY = (tsY + atY) / 2.0f;
+    int dRadius = static_cast<int>(aW * 1.1f);
+    ShapeDrawer::filledCircle(static_cast<int>(midX), static_cast<int>(midY), dRadius, litColor);
+    // Deltoid highlight
+    ShapeDrawer::filledCircle(static_cast<int>(midX) - 1, static_cast<int>(midY) - 1,
+                               static_cast<int>(dRadius * 0.4f),
+                               ColorRGBA(255, 248, 240, 15));
+}
+
+} // namespace sim
